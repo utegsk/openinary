@@ -303,16 +303,25 @@ export function validateUploadContent(
 }
 
 /**
- * The raster image type these bytes are, by signature, or undefined. For
- * labelling an encoded variant whose format the URL doesn't name (f_auto).
+ * AVIF proper: an ISO-BMFF `ftyp` box whose major brand is `avif` (still) or
+ * `avis` (sequence). Stricter than the upload matcher, which admits any
+ * BMFF container on purpose; an MP4 or MOV must not pass for an AVIF here.
+ */
+const avifBrand = (head: Buffer): boolean =>
+  marker(head, 4, "ftyp") && (marker(head, 8, "avif") || marker(head, 8, "avis"));
+
+/**
+ * The raster image type these bytes are, by signature, or undefined. Used to
+ * check that a cached transform really is in the format its key names before
+ * it is served under that format's Content-Type.
  */
 export function rasterImageTypeOf(content: Buffer): string | undefined {
   const head = content.subarray(0, SNIFF_BYTES);
-  for (const ext of ["png", "jpg", "gif", "webp", "avif"]) {
+  for (const ext of ["png", "jpg", "gif", "webp"]) {
     const type = TYPE_BY_EXT.get(ext);
     if (type?.matches(head)) return type.contentType;
   }
-  return undefined;
+  return avifBrand(head) ? TYPE_BY_EXT.get("avif")?.contentType : undefined;
 }
 
 /**

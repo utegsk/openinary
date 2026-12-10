@@ -280,3 +280,24 @@ test("a rasterised svg is labelled by its raster format, varies on Accept, stays
     }
   }
 });
+
+test("MP4 bytes under an AVIF key are re-encoded, not served as AVIF", async () => {
+  const storage = memoryStorage({ "a/photo.jpg": jpeg });
+  const get = server(storage);
+  const url = "/t/w_20/a/photo.jpg";
+  await get(url, { Accept: "image/avif" });
+
+  // Same container as AVIF (ISO-BMFF ftyp), but an MP4 brand
+  const mp4 = Buffer.concat([
+    Buffer.from([0, 0, 0, 0x18]),
+    Buffer.from("ftypmp42", "latin1"),
+    Buffer.alloc(64),
+  ]);
+  for (const key of storage.cache.keys()) storage.cache.set(key, mp4);
+  await rm("cache", { recursive: true, force: true });
+
+  const { res, body } = await get(url, { Accept: "image/avif" });
+  assert.equal(res.headers.get("content-type"), "image/avif");
+  assert.equal(sniff(body), "image/avif", "re-encoded, not the cached MP4");
+  assert.equal(sniff([...storage.cache.values()][0]), "image/avif", "entry repaired");
+});

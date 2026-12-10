@@ -154,14 +154,21 @@ export class TransformService {
 
       const cachedBuffer =
         cacheResult.cloudCacheBuffer ?? cacheResult.localCacheBuffer;
+      // Only a raster image output has a format to check its bytes against.
+      // Anything else that is neither image nor video (a font or PDF with
+      // params) is never served from cache: processFile answers it with 400.
+      const imageFormat = isVideo(ext)
+        ? undefined
+        : explicitImageFormat(effectiveParams.format);
       // An image entry whose bytes are not in its key's format was written by
       // an older build; it is re-encoded below, which overwrites it.
       const cachedIsValid =
         !!cachedBuffer &&
         (isVideo(ext) ||
-          rasterImageTypeOf(cachedBuffer) ===
-            contentTypeForFormat(effectiveParams.format));
-      if (cachedBuffer && !cachedIsValid) {
+          (!!imageFormat &&
+            rasterImageTypeOf(cachedBuffer) ===
+              contentTypeForFormat(imageFormat)));
+      if (cachedBuffer && imageFormat && !cachedIsValid) {
         logger.warn(
           { filePath, format: effectiveParams.format },
           "Cached image is not in its key's format, re-encoding",

@@ -230,3 +230,17 @@ test("a cached f_auto svg variant is labelled by its negotiated format", async (
   assert.equal(result.contentType, "image/webp");
   assert.equal(result.headers.Vary, "Accept");
 });
+
+test("a cache hit on a type that can't be transformed still answers 400", async () => {
+  for (const path of ["/t/w_20/docs/manual.pdf", "/t/w_20/fonts/brand.woff2"]) {
+    const storage = fakeStorage();
+    storage.exists = async () => true; // forced cloud cache hit
+    storage.download = async () => Buffer.from("cached-bytes");
+    const service = new TransformService(storage, fakeQueue());
+
+    const result = await service.transform({ path, context: {} as any });
+    assert.equal(result.status, 400, path);
+    assert.equal(result.contentType, "text/plain", path);
+    assert.equal(result.headers.Vary, undefined, path);
+  }
+});

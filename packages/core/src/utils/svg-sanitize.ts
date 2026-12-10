@@ -12,9 +12,17 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
  *   value is a `javascript:`-style URL are dropped. `href`/`xlink:href` may
  *   only point inside the document (`#id`), plus raster `data:` images on
  *   `<image>`/`<feImage>`. A `<use>` that points anywhere else is removed.
- * - CSS (`<style>` and `style=""`): `@import` is removed and `url()` that
- *   leaves the document becomes `none`. CSS with escapes is dropped outright,
- *   since escapes are how `url(` and `@import` get hidden.
+ * - CSS (`<style>`, `style=""` and every presentation attribute such as
+ *   `fill` or `mask`): kept only if the only URLs in it are `url(#id)`.
+ *   Anything else - `@import`, an outside or unclosed `url(`, `image-set()`,
+ *   CSS escapes (which is how `url(` and `@import` get hidden) - drops the
+ *   whole stylesheet or attribute. Nothing is cut out and stitched back
+ *   together, so removing one piece can never assemble another.
+ * - attribute names are checked case-insensitively: inlined into HTML, the
+ *   parser lowercases them, so `HREF` and `attributename` are `href` and
+ *   `attributeName` there.
+ * - `<title>` and `<desc>` keep text only: inlined into HTML their content is
+ *   parsed as HTML, where `<image src>` would become a real `<img>`.
  * - SMIL animations that target `href` or an event handler are removed, so
  *   `<set attributeName="href" to="javascript:...">` can't re-add a link.
  * - comments, processing instructions and the DOCTYPE are not carried over;
@@ -140,38 +148,40 @@ const escapeText = (value: string): string =>
 const escapeAttr = (value: string): string =>
   escapeText(value).replace(/"/g, "&quot;");
 
-const isLocalRef = (target: string): boolean => target.startsWith("#");
-
-/** A url() / href target, normalised the way a browser reads its scheme. */
-const urlTarget = (raw: string): string => raw.replace(URL_IGNORED, "");
-
-/** Every url(...) in a value points inside the document (or is a raster image). */
-function urlsAreLocal(value: string): boolean {
-  for (const m of value.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) {
-    const target = urlTarget(m[2]);
-    if (!isLocalRef(target) && !RASTER_DATA_URI.test(target)) return false;
-  }
-  return true;
+/**
+ * An href as the URL parser reads it: leading and trailing C0 controls and
+ * spaces trimmed, tabs and newlines removed anywhere. Nothing else - a
+ * U+2000 in front of `#x` makes it a relative URL, not a fragment.
+ */
+function hrefTarget(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) <= 0x20) start++;
+  while (end > start && raw.charCodeAt(end - 1) <= 0x20) end--;
+  return raw.slice(start, end).replace(/[\t\n\r]/g, "");
 }
 
+/** Only for spotting a dangerous scheme: strips everything a browser might. */
+const schemeProbe = (raw: string): string => raw.replace(URL_IGNORED, "");
+
 /**
- * Returns CSS that can neither load anything from outside the document nor
- * run script, or null when it cannot be made so safely.
+ * `url(#id)` - a reference inside the document, quoted or not. Each part is a
+ * single character class, so matching is linear on any input.
  */
-function sanitizeCss(css: string): string | null {
-  if (css.includes("\\")) return null; // escapes hide url( and @import
-  if (DANGEROUS_SCHEME.test(css.replace(URL_IGNORED, ""))) return null;
-  if (/expression\s*\(|-moz-binding|behavior\s*:/i.test(css)) return null;
-  // Functions that take a bare string URL, outside url().
-  if (/image-set\s*\(|\bimage\s*\(|cross-fade\s*\(|\belement\s*\(/i.test(css)) {
-    return null;
-  }
-  return css
-    .replace(/@import[^;]*;?/gi, "")
-    .replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (match, _q, raw: string) => {
-      const target = urlTarget(raw);
-      return isLocalRef(target) || RASTER_DATA_URI.test(target) ? match : "none";
-    });
+const LOCAL_URL = /url\(\s*(?:#[^\s'"()\\]*|'#[^'()\\]*'|"#[^"()\\]*")\s*\)/gi;
+
+/** Anything in CSS that can load, run or hide something. */
+const CSS_UNSAFE =
+  /\\|url\s*\(|@import|image-set\s*\(|\bimage\s*\(|cross-fade\s*\(|\belement\s*\(|expression\s*\(|-moz-binding|behavior\s*:/i;
+
+/**
+ * Whether CSS (a stylesheet, a declaration list or a presentation attribute
+ * value) can neither load anything from outside the document nor run script.
+ * Unsafe CSS is never repaired, only refused.
+ */
+function isSafeCss(css: string): boolean {
+  if (DANGEROUS_SCHEME.test(schemeProbe(css))) return false;
+  return !CSS_UNSAFE.test(css.replace(LOCAL_URL, ""));
 }
 
 type XmlNode = Record<string, unknown> & { ":@"?: Record<string, string> };
@@ -236,14 +246,19 @@ class Serializer {
     for (const [name, raw] of Object.entries(rawAttrs)) {
       attrs.set(name, decodeEntities(String(raw)));
     }
+    // Lowercased names: what an HTML parser sees when the SVG is inlined.
+    const lowered = [...attrs].map(([n, v]) => [n.toLowerCase(), v] as const);
 
     // A default-namespace switch turns everything below into HTML or MathML.
-    const xmlns = attrs.get("xmlns");
-    if (xmlns !== undefined && xmlns !== SVG_NS) return "";
+    if (lowered.some(([n, v]) => n === "xmlns" && v !== SVG_NS)) return "";
 
     if (ANIMATION_ELEMENTS.has(tag)) {
-      const target = (attrs.get("attributeName") ?? "").trim();
-      if (/^(?:xlink:)?href$/i.test(target) || /^on/i.test(target)) return "";
+      for (const [n, v] of lowered) {
+        if (n !== "attributename") continue;
+        const target = v.trim().toLowerCase();
+        if (/^(?:xlink:)?href$/.test(target) || target.startsWith("on")) return "";
+        if (target === "style" || target === "src") return "";
+      }
     }
 
     const kept: [string, string][] = [];
@@ -255,9 +270,12 @@ class Serializer {
 
     let body: string;
     if (tag === "style") {
-      const css = sanitizeCss(this.textOf(children));
-      if (css === null) return "";
+      const css = this.textOf(children);
+      if (!isSafeCss(css)) return "";
       body = escapeText(css);
+    } else if (tag === "title" || tag === "desc") {
+      // HTML integration points: inlined, their content is parsed as HTML.
+      body = escapeText(this.textOf(children));
     } else {
       body = this.nodes(children);
     }
@@ -276,25 +294,29 @@ class Serializer {
   /** The value to keep, null to drop the attribute, or "drop-element". */
   attribute(tag: string, name: string, value: string): string | null | "drop-element" {
     if (!NAME.test(name)) return null;
-    if (/^on/i.test(name)) return null;
+    const lower = name.toLowerCase();
+    if (lower.startsWith("on")) return null;
     if (name.includes(":") && !ALLOWED_PREFIXED_ATTRS.has(name)) return null;
     if (name === "xmlns:xlink" && value !== XLINK_NS) return null;
+    // Not SVG, but a URL to an HTML parser (<image src> becomes <img src>).
+    if (lower === "src" || lower === "srcset" || lower === "xml:base") return null;
 
-    if (name === "href" || name === "xlink:href") {
-      const target = urlTarget(value);
+    if (lower === "href" || lower === "xlink:href") {
+      // Only the canonical spelling is kept: `HREF` is a different, inert
+      // attribute in XML, but `href` to an HTML parser.
+      if (name !== "href" && name !== "xlink:href") return null;
+      const target = hrefTarget(value);
       const ok =
-        isLocalRef(target) ||
+        (target.startsWith("#") && !DANGEROUS_SCHEME.test(schemeProbe(value))) ||
         (IMAGE_ELEMENTS.has(tag) && RASTER_DATA_URI.test(target));
       if (!ok) return tag === "use" ? "drop-element" : null;
       if (name === "xlink:href") this.usesXlink = true;
       return value;
     }
 
-    if (name === "style") return sanitizeCss(value);
-
-    if (DANGEROUS_SCHEME.test(value.replace(URL_IGNORED, ""))) return null;
-    if (/url\s*\(/i.test(value) && !urlsAreLocal(value)) return null;
-    return value;
+    // Every other value may be CSS: style, and presentation attributes such
+    // as fill, mask, filter or clip-path, which take url().
+    return isSafeCss(value) ? value : null;
   }
 }
 

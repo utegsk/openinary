@@ -303,3 +303,35 @@ test("an uploaded svg with a <script> is delivered stripped and sandboxed", asyn
   );
   assert.doesNotMatch(body, /script|onload|alert/);
 });
+
+// Upload validation (and the SVG rewrite) vouches for a file's bytes as the
+// type its extension named. A rename into another type would skip all of it:
+// upload markup as .enc (which accepts any bytes), rename it to .svg.
+
+test("a rename can't change a file's type", async () => {
+  const { createStorageRoute } = await import("./storage");
+  const renamed: string[] = [];
+  const storage = {
+    existsOriginalPath: async (p: string) => p === "x.enc" || p === "photo.jpeg",
+    folderExists: async () => false,
+    renameOriginal: async (_from: string, to: string) => {
+      renamed.push(to);
+    },
+    invalidateAllCacheEntries: () => {},
+  };
+  const app = new Hono();
+  app.route("/storage", createStorageRoute({ ...deps(), storage } as any));
+  const rename = (from: string, name: string) =>
+    app.request(`/storage/${from}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+
+  assert.equal((await rename("x.enc", "x.svg")).status, 400);
+  assert.deepEqual(renamed, []);
+
+  // same type under another spelling is still a plain rename
+  assert.equal((await rename("photo.jpeg", "photo.jpg")).status, 200);
+  assert.deepEqual(renamed, ["photo.jpg"]);
+});

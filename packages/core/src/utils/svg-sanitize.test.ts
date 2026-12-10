@@ -102,20 +102,88 @@ test("drops elements that switch namespace, and namespaced extras", () => {
   assert.equal(out, `<svg ${NS}><rect width="2"/></svg>`);
 });
 
-test("cleans CSS: no @import, no external url(), no escapes", () => {
+test("keeps CSS that only references the document, refuses the rest", () => {
   const out = clean(
-    `<svg ${NS}><style>@import url(https://evil.example/x.css);` +
-      `.a{fill:url(#g);background:url("https://evil.example/p.png")}</style>` +
+    `<svg ${NS}><style>.a{fill:url(#g)} .b{fill:url( "#h" )}</style>` +
+      `<style>@import url(https://evil.example/x.css);.a{fill:red}</style>` +
+      `<style>.a{background:url("https://evil.example/p.png")}</style>` +
       `<rect style="fill:url(https://evil.example/x)"/>` +
       `<rect style="fill:red"/>` +
       `<rect style="background:u\\72 l(https://evil.example)"/>` +
-      `<rect fill="url(https://evil.example/f.svg#a)"/></svg>`,
+      `<rect fill="url(https://evil.example/f.svg#a)"/>` +
+      `<rect fill="url(#g)"/></svg>`,
   );
   assertInert(out);
-  assert.match(out, /<style>\.a\{fill:url\(#g\);background:none\}<\/style>/);
-  assert.match(out, /<rect style="fill:none"\/>/);
-  assert.match(out, /<rect style="fill:red"\/>/);
-  assert.equal((out.match(/<rect\/>/g) ?? []).length, 2);
+  assert.equal(
+    out,
+    `<svg ${NS}><style>.a{fill:url(#g)} .b{fill:url( "#h" )}</style>` +
+      `<rect/><rect style="fill:red"/><rect/><rect/><rect fill="url(#g)"/></svg>`,
+  );
+});
+
+// Found in review: each of these came out able to load something once the
+// SVG is inlined into an HTML page.
+
+test("removing one @import can't assemble another", () => {
+  const out = clean(
+    `<svg ${NS}><style>@imp@import;ort "https://evil.example/x.css";</style></svg>`,
+  );
+  assert.equal(out, `<svg ${NS}/>`);
+});
+
+test("an unclosed url( is refused, in CSS and in attributes", () => {
+  const out = clean(
+    `<svg ${NS}><style>svg{background:url(https://evil.example/a</style>` +
+      `<rect mask="url(https://evil.example/m.png"/></svg>`,
+  );
+  assert.equal(out, `<svg ${NS}><rect/></svg>`);
+});
+
+test("CSS escapes are refused in presentation attributes too", () => {
+  const out = clean(
+    `<svg ${NS}><rect mask="u\\72l(https://evil.example/m.png)"/></svg>`,
+  );
+  assert.equal(out, `<svg ${NS}><rect/></svg>`);
+});
+
+test("attribute names are checked the way an HTML parser reads them", () => {
+  const out = clean(
+    `<svg ${NS}><image HREF="https://evil.example/t.png"/>` +
+      `<a HREF="https://evil.example"><rect/></a>` +
+      `<rect STYLE="background:u\\72l(https://evil.example)"/>` +
+      `<image><set attributename="href" to="https://evil.example/t.png"/></image>` +
+      `<image src="https://evil.example/t.png"/></svg>`,
+  );
+  assertInert(out);
+  assert.equal(
+    out,
+    `<svg ${NS}><image/><a><rect/></a><rect/><image/><image/></svg>`,
+  );
+});
+
+test("<title> and <desc> keep text only", () => {
+  const out = clean(
+    `<svg ${NS}><desc>Logo <image src="https://evil.example/t.png"/><style/></desc>` +
+      `<title>Brand <tspan>name</tspan></title></svg>`,
+  );
+  assert.equal(out, `<svg ${NS}><desc>Logo </desc><title>Brand </title></svg>`);
+});
+
+test("a fragment href means a fragment, not a relative URL", () => {
+  const out = clean(`<svg ${NS}><use href="${String.fromCharCode(0x2000)}#x"/></svg>`);
+  assert.equal(out, `<svg ${NS}/>`);
+  // what the URL parser itself strips is still a fragment
+  assert.equal(
+    clean(`<svg ${NS}><use href=" #x"/></svg>`),
+    `<svg ${NS}><use href=" #x"/></svg>`,
+  );
+});
+
+test("a pathological stylesheet is checked in linear time", () => {
+  const start = Date.now();
+  clean(`<svg ${NS}><style>${"url(".repeat(50000)}</style></svg>`);
+  clean(`<svg ${NS}><rect fill="${"url(#".repeat(50000)}"/></svg>`);
+  assert.ok(Date.now() - start < 1000, `took ${Date.now() - start}ms`);
 });
 
 test("escapes text so it stays text when the SVG is inlined into HTML", () => {

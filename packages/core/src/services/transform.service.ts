@@ -278,11 +278,21 @@ export class TransformService {
     // f_avif on a .mp4 caches an image, and the route's path-extension
     // fallback would mislabel it video/mp4 (browsers then render an empty
     // player). Mirrors the contentType the worker uploads to cloud cache.
+    //
+    // Images likewise: a cached variant is whatever format it was encoded to,
+    // which for a rasterised .svg is never image/svg+xml - and unlike raster
+    // types, browsers will not sniff their way past that label. Formats that
+    // don't name an image type (f_auto) still fall back to the extension.
+    const imageType = effectiveParams.format
+      ? contentTypeForFormat(String(effectiveParams.format))
+      : "";
     const contentType = isVideo(ext)
       ? contentTypeForFormat(
           determineOutputFormat(ext, effectiveParams.format).format,
         )
-      : ""; // Images: route handler falls back to path extension
+      : imageType.startsWith("image/")
+        ? imageType
+        : "";
 
     return {
       buffer,

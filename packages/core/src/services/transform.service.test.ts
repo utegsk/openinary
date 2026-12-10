@@ -210,3 +210,18 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
   assert.equal(meta.format, "png");
   assert.equal(meta.width, 20);
 });
+
+test("a cached rasterised svg is labelled with its raster type", async () => {
+  const storage = fakeStorage();
+  storage.exists = async () => true; // cloud cache hit
+  storage.download = async () => Buffer.from("png-bytes");
+  const service = new TransformService(storage, fakeQueue());
+
+  const result = await service.transform({
+    path: "/t/w_20,f_png/brand/logo.svg",
+    userAgent: "",
+    context: {} as any,
+  });
+  // not "", which the route would turn into image/svg+xml from the extension
+  assert.equal(result.contentType, "image/png");
+});

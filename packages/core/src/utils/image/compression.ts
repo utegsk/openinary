@@ -366,38 +366,6 @@ export class Compression {
   }
 
   /**
-   * Determines the optimal format for a browser without doing full optimization
-   * This is used for cache key generation
-   */
-  determineOptimalFormatForCache(
-    userAgent?: string,
-    acceptHeader?: string,
-    originalFormat?: string
-  ): string {
-    // If format is explicitly specified, we wouldn't call this, but handle it anyway
-    const supportsAVIF = this.supportsFormat('avif', userAgent, acceptHeader);
-    const supportsWebP = this.supportsFormat('webp', userAgent, acceptHeader);
-    
-    // Prefer AVIF if supported (best compression)
-    if (supportsAVIF) {
-      return 'avif';
-    }
-    
-    // Fallback to WebP if supported
-    if (supportsWebP) {
-      return 'webp';
-    }
-    
-    // For legacy browsers, preserve PNG if original is PNG (for transparency)
-    // Otherwise use JPEG
-    if (originalFormat === 'png') {
-      return 'png';
-    }
-    
-    return 'jpeg';
-  }
-
-  /**
    * Checks browser support for a format
    */
   private supportsFormat(format: string, userAgent?: string, acceptHeader?: string): boolean {

@@ -43,9 +43,13 @@ export function createTransformRoute(deps: RouteDeps) {
       // can be left awaiting one that never settles, with no status to report.
       // Dropping it unconditionally trades that for the last line above -
       // a bare /t/<video> would stream the original with no length at all.
+      //
+      // Vary is appended, not set: the CORS middleware has already written
+      // `Vary: Origin`, and replacing it would drop that half of the key.
       Object.entries(result.headers).forEach(([key, value]) => {
-        if (key.toLowerCase() === "content-length" && !result.stream) return;
-        c.header(key, value);
+        const name = key.toLowerCase();
+        if (name === "content-length" && !result.stream) return;
+        c.header(key, value, name === "vary" ? { append: true } : undefined);
       });
 
       // A stored original is served back untouched, so a file whose bytes are

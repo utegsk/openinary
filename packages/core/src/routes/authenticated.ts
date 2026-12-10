@@ -23,7 +23,6 @@ export function createAuthenticatedRoute(deps: RouteDeps) {
 
   t.get("/*", async (c) => {
     const path = c.req.path;
-    const userAgent = c.req.header("User-Agent") ?? "";
     const acceptHeader = c.req.header("Accept");
 
     try {
@@ -125,7 +124,6 @@ export function createAuthenticatedRoute(deps: RouteDeps) {
       // Use the transform service with the constructed path
       const result = await transformService.transform({
         path: transformPath,
-        userAgent,
         acceptHeader,
         context: c,
       });

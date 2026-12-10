@@ -15,13 +15,11 @@ export function createTransformRoute(deps: RouteDeps) {
 
   t.get("/*", async (c) => {
     const path = c.req.path;
-    const userAgent = c.req.header("User-Agent") ?? "";
     const acceptHeader = c.req.header("Accept");
 
     try {
       const result = await transformService.transform({
         path,
-        userAgent,
         acceptHeader,
         context: c,
         sourceUrl: remoteSourceUrl(c),
@@ -43,9 +41,13 @@ export function createTransformRoute(deps: RouteDeps) {
       // can be left awaiting one that never settles, with no status to report.
       // Dropping it unconditionally trades that for the last line above -
       // a bare /t/<video> would stream the original with no length at all.
+      //
+      // Vary is appended, not set, so it composes with any Vary another
+      // middleware writes (CORS adds `Origin` on the way out).
       Object.entries(result.headers).forEach(([key, value]) => {
-        if (key.toLowerCase() === "content-length" && !result.stream) return;
-        c.header(key, value);
+        const name = key.toLowerCase();
+        if (name === "content-length" && !result.stream) return;
+        c.header(key, value, name === "vary" ? { append: true } : undefined);
       });
 
       // A stored original is served back untouched, so a file whose bytes are

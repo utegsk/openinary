@@ -160,7 +160,6 @@ export function createUploadRoute(deps: RouteDeps) {
       try {
         const result = await transformService.transform({
           path: transformPath,
-          userAgent: c.req.header("User-Agent") ?? "",
           acceptHeader: c.req.header("Accept"),
           context: c,
         });

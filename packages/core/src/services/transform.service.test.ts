@@ -35,7 +35,6 @@ test("a bare video URL serves the original and queues nothing", async () => {
 
   const result = await service.transform({
     path: "/t/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -53,7 +52,6 @@ test("a pending video transform answers 202 instead of the original", async () =
 
   const result = await service.transform({
     path: "/t/w_640,q_80/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -75,8 +73,7 @@ test("the 202 status URL resolves to the job the transform queued", async () => 
     (
       await service.transform({
         path: "/t/w_640,q_80/videos/clip.mp4",
-        userAgent: "",
-        context: {} as any,
+            context: {} as any,
       })
     ).buffer!.toString(),
   );
@@ -107,14 +104,12 @@ test("a cached video→image transform is served as an image, not video/mp4", as
 
   const image = await service.transform({
     path: "/t/f_avif/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(image.contentType, "image/avif");
 
   const video = await service.transform({
     path: "/t/w_640,q_80/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(video.contentType, "video/mp4");
@@ -125,7 +120,6 @@ test("q_auto opts a video into transformation", async () => {
 
   const result = await service.transform({
     path: "/t/q_auto/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -138,7 +132,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const glb = await service.transform({
     path: "/t/models/duck.glb",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(glb.stream, "glb original should be streamed");
@@ -146,7 +139,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const wav = await service.transform({
     path: "/t/audio/sfx.wav",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(wav.stream, "wav original should be streamed");
@@ -154,7 +146,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const pdf = await service.transform({
     path: "/t/docs/contract.pdf",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(pdf.stream, "pdf original should be streamed");
@@ -166,7 +157,6 @@ test("transform params on a non-transformable type 400 instead of serving or err
 
   const result = await service.transform({
     path: "/t/w_500/audio/sfx.wav",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -191,7 +181,6 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
   // get one, an svg must not.
   const original = await service.transform({
     path: "/t/brand/logo.svg",
-    userAgent: "",
     acceptHeader: "image/avif,image/webp,*/*",
     context: {} as any,
   });
@@ -200,7 +189,6 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
 
   const raster = await service.transform({
     path: "/t/w_20,f_png/brand/logo.svg",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(raster.status, undefined);
@@ -214,19 +202,20 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
 test("a cached rasterised svg is labelled with its raster type", async () => {
   const storage = fakeStorage();
   storage.exists = async () => true; // cloud cache hit
-  storage.download = async () => Buffer.from("png-bytes");
+  // PNG signature: a cached entry is only served if its bytes match its key
+  storage.download = async () =>
+    Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.alloc(32)]);
   const service = new TransformService(storage, fakeQueue());
 
   const result = await service.transform({
     path: "/t/w_20,f_png/brand/logo.svg",
-    userAgent: "",
     context: {} as any,
   });
   // not "", which the route would turn into image/svg+xml from the extension
   assert.equal(result.contentType, "image/png");
 });
 
-test("a cached f_auto svg variant is labelled by its bytes", async () => {
+test("a cached f_auto svg variant is labelled by its negotiated format", async () => {
   const storage = fakeStorage();
   storage.exists = async () => true; // cloud cache hit
   storage.download = async () =>
@@ -235,8 +224,23 @@ test("a cached f_auto svg variant is labelled by its bytes", async () => {
 
   const result = await service.transform({
     path: "/t/w_20,f_auto/brand/logo.svg",
-    userAgent: "",
+    acceptHeader: "image/webp,*/*",
     context: {} as any,
   });
   assert.equal(result.contentType, "image/webp");
+  assert.equal(result.headers.Vary, "Accept");
+});
+
+test("a cache hit on a type that can't be transformed still answers 400", async () => {
+  for (const path of ["/t/w_20/docs/manual.pdf", "/t/w_20/fonts/brand.woff2"]) {
+    const storage = fakeStorage();
+    storage.exists = async () => true; // forced cloud cache hit
+    storage.download = async () => Buffer.from("cached-bytes");
+    const service = new TransformService(storage, fakeQueue());
+
+    const result = await service.transform({ path, context: {} as any });
+    assert.equal(result.status, 400, path);
+    assert.equal(result.contentType, "text/plain", path);
+    assert.equal(result.headers.Vary, undefined, path);
+  }
 });

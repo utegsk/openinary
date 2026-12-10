@@ -7,6 +7,7 @@ import {
   deliveryHeadersForExt,
   isDownloadOnlyExt,
   isOriginalOnlyExt,
+  rasterImageTypeOf,
   sanitizeUploadContent,
   stripUrlHostile,
   validateUploadContent,
@@ -333,5 +334,19 @@ test("web fonts are accepted by magic bytes, as opaque originals", () => {
 test("font delivery is CORS-open for cross-origin @font-face", () => {
   for (const e of ["woff2", "woff", "ttf", "OTF"]) {
     assert.equal(deliveryHeadersForExt(e)["Access-Control-Allow-Origin"], "*", e);
+  }
+});
+
+test("rasterImageTypeOf takes only a real AVIF brand as AVIF", () => {
+  const box = (brand: string) =>
+    Buffer.concat([
+      Buffer.from([0, 0, 0, 0x1c]),
+      Buffer.from(`ftyp${brand}`, "latin1"),
+      Buffer.alloc(32),
+    ]);
+  assert.equal(rasterImageTypeOf(box("avif")), "image/avif");
+  assert.equal(rasterImageTypeOf(box("avis")), "image/avif");
+  for (const brand of ["mp42", "isom", "qt  ", "heic"]) {
+    assert.equal(rasterImageTypeOf(box(brand)), undefined, brand);
   }
 });

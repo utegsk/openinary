@@ -1,5 +1,6 @@
 import { Context } from "hono";
 import { existsSync } from "fs";
+import sharp from "sharp";
 import { CloudStorage } from "../utils/storage/index";
 import { parseParams } from "../utils/parser";
 import { transformImage } from "../utils/image/index";
@@ -12,6 +13,7 @@ import {
   readFromCache,
   SmartCache,
 } from "../utils/cache";
+import { explicitImageFormat } from "../utils/image/negotiate";
 
 /**
  * Sets the Content-Type header based on file extension or content-type string
@@ -338,8 +340,6 @@ export async function prepareSourceFile(
 export async function processImage(
   originalPath: string,
   params: ReturnType<typeof parseParams>,
-  userAgent: string | undefined,
-  acceptHeader: string | undefined,
   compression: Compression
 ): Promise<{ buffer: Buffer; contentType: string; optimizationResult?: any }> {
   // Basic processing with existing parameters
@@ -351,50 +351,34 @@ export async function processImage(
   await writeFile(tempOptimPath, basicBuffer);
 
   try {
-    // Advanced optimization
+    // params.format is always a concrete image format by now (resolved in
+    // TransformService), so this never falls back to browser detection: the
+    // output may depend on the request only through Accept, which is in Vary.
     const optimizationResult = await compression.optimizeForDelivery(
       tempOptimPath,
-      params,
-      userAgent,
-      acceptHeader
+      params
     );
-
-    const contentType = `image/${optimizationResult.format}`;
-
-    // Cleanup temporary file
-    await unlink(tempOptimPath);
 
     return {
       buffer: optimizationResult.buffer,
-      contentType,
+      contentType: `image/${optimizationResult.format}`,
       optimizationResult,
     };
   } catch (error) {
-    logger.warn({ error: serializeError(error), originalPath }, "Advanced compression failed, using basic");
-
-    // Determine content type from extension
-    const ext = originalPath.split(".").pop()?.toLowerCase();
-    let contentType = "image/jpeg"; // default
-    if (ext?.match(/png/)) {
-      contentType = "image/png";
-    } else if (ext?.match(/webp/)) {
-      contentType = "image/webp";
-    } else if (ext?.match(/avif/)) {
-      contentType = "image/avif";
-    } else if (ext?.match(/gif/)) {
-      contentType = "image/gif";
-    } else if (ext?.match(/psd/)) {
-      contentType = "image/png"; // PSD is decoded to PNG before Sharp processing
-    }
-
-    // Cleanup in case of error
-    try {
-      await unlink(tempOptimPath);
-    } catch {
-      // Ignore cleanup errors
-    }
-
-    return { buffer: basicBuffer, contentType };
+    // The result is cached under, and labelled with, the requested format, so
+    // the fallback must still be encoded in that format. Serving the basic
+    // transform's bytes as they are (the source's own format, or PNG after
+    // rounded corners) would put e.g. JPEG bytes under an image/avif label.
+    const format = explicitImageFormat(params.format);
+    if (!format) throw error;
+    logger.warn({ error: serializeError(error), originalPath }, "Advanced compression failed, encoding the basic transform directly");
+    const quality = Number.parseInt(String(params.quality), 10);
+    const buffer = await sharp(basicBuffer, { animated: true })
+      .toFormat(format, Number.isFinite(quality) ? { quality } : {})
+      .toBuffer();
+    return { buffer, contentType: `image/${format}` };
+  } finally {
+    await unlink(tempOptimPath).catch(() => {});
   }
 }
 

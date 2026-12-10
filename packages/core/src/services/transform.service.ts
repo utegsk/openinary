@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { Context } from "hono";
 import { getCachePath, existsInCache, deleteCachedFiles } from "../utils/cache";
 import { parseParams, isTransformSegment } from "../utils/parser";
@@ -17,12 +18,16 @@ import {
   performPeriodicCacheCleanup,
 } from "../routes/transform-helpers";
 import { TRANSFORMATION_PRIORITY } from "../utils/video/config";
-import { rasterImageTypeOf } from "../utils/upload-validation";
 import {
   VIDEO_FORMATS,
   contentTypeForFormat,
   determineOutputFormat,
 } from "../utils/video/format";
+import {
+  explicitImageFormat,
+  negotiateImageFormat,
+} from "../utils/image/negotiate";
+import { rasterImageTypeOf } from "../utils/upload-validation";
 
 const isVideo = (ext: string | undefined): ext is string =>
   !!ext && VIDEO_FORMATS.has(ext);
@@ -40,7 +45,7 @@ const isSvg = (ext: string | undefined): boolean => ext === "svg";
 // Types for the service
 export interface TransformRequest {
   path: string;
-  userAgent: string;
+  /** The only request header that may change the output (see negotiate.ts) */
   acceptHeader?: string;
   context: Context;
   /**
@@ -86,7 +91,7 @@ export class TransformService {
    * Main transformation method that handles the complete flow
    */
   async transform(request: TransformRequest): Promise<TransformResult> {
-    const { path, userAgent, acceptHeader, sourceUrl } = request;
+    const { path, acceptHeader, sourceUrl } = request;
 
     try {
       // Parse path and parameters
@@ -101,13 +106,18 @@ export class TransformService {
       const ext = filePath.split(".").pop()?.toLowerCase();
 
       // Get effective parameters with format optimization
-      const { effectiveParams, cachePath } =
-        await this.getEffectiveParamsAndCachePath(
-          path,
-          params,
-          userAgent,
-          acceptHeader,
-        );
+      const { effectiveParams, cachePath, negotiated } =
+        this.getEffectiveParamsAndCachePath(path, params, acceptHeader);
+
+      // A format picked from Accept gives different clients different bytes
+      // at the same URL, so every response for it names Accept as part of the
+      // cache key. Without it a shared cache hands the first client's AVIF to
+      // a browser that asked for JPEG. An explicit f_ is the same for everyone
+      // and stays cacheable without it.
+      const asVariant = (result: TransformResult): TransformResult =>
+        negotiated
+          ? { ...result, headers: { ...result.headers, Vary: "Accept" } }
+          : result;
 
       // Verify original file exists
       const fileCheck = await verifyFileExists(
@@ -142,35 +152,45 @@ export class TransformService {
         cachePath,
       );
 
-      if (cacheResult.cloudCacheBuffer) {
-        return this.formatCacheResponse(
-          cacheResult.cloudCacheBuffer,
-          effectiveParams,
-          ext,
-          "cloud",
+      const cachedBuffer =
+        cacheResult.cloudCacheBuffer ?? cacheResult.localCacheBuffer;
+      // Only a raster image output has a format to check its bytes against.
+      // Anything else that is neither image nor video (a font or PDF with
+      // params) is never served from cache: processFile answers it with 400.
+      const imageFormat = isVideo(ext)
+        ? undefined
+        : explicitImageFormat(effectiveParams.format);
+      // An image entry whose bytes are not in its key's format was written by
+      // an older build; it is re-encoded below, which overwrites it.
+      const cachedIsValid =
+        !!cachedBuffer &&
+        (isVideo(ext) ||
+          (!!imageFormat &&
+            rasterImageTypeOf(cachedBuffer) ===
+              contentTypeForFormat(imageFormat)));
+      if (cachedBuffer && imageFormat && !cachedIsValid) {
+        logger.warn(
+          { filePath, format: effectiveParams.format },
+          "Cached image is not in its key's format, re-encoding",
         );
       }
-
-      if (cacheResult.localCacheBuffer) {
-        return this.formatCacheResponse(
-          cacheResult.localCacheBuffer,
-          effectiveParams,
-          ext,
-          "local",
+      if (cachedBuffer && cachedIsValid) {
+        return asVariant(
+          this.formatCacheResponse(cachedBuffer, effectiveParams, ext),
         );
       }
 
       // Process the file
-      return await this.processFile(
-        path,
-        filePath,
-        localPath,
-        ext,
-        effectiveParams,
-        cachePath,
-        userAgent,
-        acceptHeader,
-        sourceUrl,
+      return asVariant(
+        await this.processFile(
+          path,
+          filePath,
+          localPath,
+          ext,
+          effectiveParams,
+          cachePath,
+          sourceUrl,
+        ),
       );
     } catch (error) {
       return this.handleTransformationError(error, request);
@@ -185,29 +205,30 @@ export class TransformService {
   }
 
   /**
-   * Get effective parameters with format optimization and cache path
+   * Resolve the output format and the cache key for this request.
+   *
+   * An image always leaves here with a concrete image format in
+   * effectiveParams.format: the one the URL pins, or one negotiated from
+   * Accept (no f_, f_auto, or a video f_ on an image source). Both the cache
+   * keys and the served Content-Type are derived from it, so a cached variant
+   * can never be stored or labelled under a format other than its own.
    */
-  private async getEffectiveParamsAndCachePath(
+  private getEffectiveParamsAndCachePath(
     path: string,
     params: any,
-    userAgent?: string,
     acceptHeader?: string,
-  ): Promise<{ effectiveParams: any; cachePath: string }> {
+  ): { effectiveParams: any; cachePath: string; negotiated: boolean } {
     const ext = path.split(".").pop()?.toLowerCase();
     let effectiveParams = { ...params };
     let cachePath = getCachePath(path);
 
-    // Determine optimal format if not explicitly specified. An SVG only gets
-    // one once it is being rasterised: its bare URL is the original, and a
-    // rasterised one must carry its format in the cache key like any image.
+    // An SVG only gets a format once it is being rasterised: its bare URL is
+    // the (sanitised) original, and a rasterised one must carry its format in
+    // the cache key like any image.
     const rasterising =
       isRasterImage(ext) || (isSvg(ext) && Object.keys(params).length > 0);
-    if (!params.format && rasterising) {
-      const optimalFormat = this.compression.determineOptimalFormatForCache(
-        userAgent,
-        acceptHeader,
-        ext,
-      );
+    if (rasterising && !explicitImageFormat(params.format)) {
+      const optimalFormat = negotiateImageFormat(acceptHeader, ext);
       effectiveParams = { ...params, format: optimalFormat };
 
       // Update cache path to include the optimal format
@@ -216,9 +237,20 @@ export class TransformService {
         `/t/format:${optimalFormat}/$1`,
       );
       cachePath = getCachePath(pathWithFormat);
+      return { effectiveParams, cachePath, negotiated: true };
     }
 
-    return { effectiveParams, cachePath };
+    return { effectiveParams, cachePath, negotiated: false };
+  }
+
+  /**
+   * Strong validator: a hash of the bytes sent. A valid entity-tag (ASCII, no
+   * embedded quotes), the same whether the variant was just encoded or read
+   * back from a cache, distinct per variant, and it changes when a re-upload
+   * or a new encoder changes the bytes.
+   */
+  private bytesETag(buffer: Buffer): string {
+    return `"${createHash("sha1").update(buffer).digest("base64url")}"`;
   }
 
   /**
@@ -262,11 +294,10 @@ export class TransformService {
     buffer: Buffer,
     effectiveParams: any,
     ext: string | undefined,
-    _cacheType: "cloud" | "local",
   ): TransformResult {
     const headers: Record<string, string> = {
       "Cache-Control": "public, max-age=31536000, must-revalidate",
-      ETag: `"${JSON.stringify(effectiveParams)}"`,
+      ETag: this.bytesETag(buffer),
       "Content-Length": buffer.length.toString(),
     };
 
@@ -275,25 +306,17 @@ export class TransformService {
       headers["X-Video-Status"] = "ready";
     }
 
-    // Video sources must derive the type from the requested output format:
-    // f_avif on a .mp4 caches an image, and the route's path-extension
-    // fallback would mislabel it video/mp4 (browsers then render an empty
-    // player). Mirrors the contentType the worker uploads to cloud cache.
-    //
-    // Images likewise: a cached variant is whatever format it was encoded to,
-    // which for a rasterised .svg is never image/svg+xml - and unlike raster
-    // types, browsers will not sniff their way past that label. Formats that
-    // don't name an image type (f_auto) are read from the bytes' signature.
-    const imageType = effectiveParams.format
-      ? contentTypeForFormat(String(effectiveParams.format))
-      : "";
-    const contentType = isVideo(ext)
-      ? contentTypeForFormat(
-          determineOutputFormat(ext, effectiveParams.format).format,
-        )
-      : imageType.startsWith("image/")
-        ? imageType
-        : (rasterImageTypeOf(buffer) ?? "");
+    // The type comes from the format the cached bytes were encoded in, never
+    // from the path: a .jpg is cached as AVIF/WebP/JPEG/PNG depending on the
+    // resolved format, a rasterised .svg is never image/svg+xml, and f_avif on
+    // a .mp4 caches an image. Images always carry a concrete format here (see
+    // getEffectiveParamsAndCachePath); video sources resolve theirs the way
+    // the worker that encoded them did.
+    const contentType = contentTypeForFormat(
+      isVideo(ext)
+        ? determineOutputFormat(ext, effectiveParams.format).format
+        : effectiveParams.format,
+    );
 
     return {
       buffer,
@@ -313,8 +336,6 @@ export class TransformService {
     ext: string | undefined,
     effectiveParams: any,
     cachePath: string,
-    userAgent?: string,
-    acceptHeader?: string,
     sourceUrl?: string,
   ): Promise<TransformResult> {
     // Video transformations (non-thumbnail) are processed by the background
@@ -389,8 +410,6 @@ export class TransformService {
         const result = await this.processImageFile(
           sourcePath,
           effectiveParams,
-          userAgent,
-          acceptHeader,
         );
         buffer = result.buffer;
         contentType = result.contentType;
@@ -426,13 +445,10 @@ export class TransformService {
       await performPeriodicCacheCleanup();
 
       // Format response
-      // encodeURIComponent keeps ETag ASCII-only: HTTP header values must be a
-      // ByteString, and raw file paths can contain non-ASCII or NFD-decomposed
-      // accented characters (e.g. a combining accent has a code point > 255)
       const headers: Record<string, string> = {
         "Content-Length": buffer.length.toString(),
         "Cache-Control": "public, max-age=31536000, must-revalidate",
-        ETag: `"${encodeURIComponent(filePath)}-${JSON.stringify(effectiveParams)}"`,
+        ETag: this.bytesETag(buffer),
       };
 
       // Add optimization headers if available
@@ -470,20 +486,12 @@ export class TransformService {
   private async processImageFile(
     sourcePath: string,
     effectiveParams: any,
-    userAgent?: string,
-    acceptHeader?: string,
   ): Promise<{
     buffer: Buffer;
     contentType: string;
     optimizationResult?: any;
   }> {
-    return await processImage(
-      sourcePath,
-      effectiveParams,
-      userAgent,
-      acceptHeader,
-      this.compression,
-    );
+    return await processImage(sourcePath, effectiveParams, this.compression);
   }
 
   /**

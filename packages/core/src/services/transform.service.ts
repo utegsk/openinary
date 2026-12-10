@@ -25,6 +25,7 @@ import {
 } from "../utils/video/format";
 import {
   explicitImageFormat,
+  isEncodedAs,
   negotiateImageFormat,
 } from "../utils/image/negotiate";
 
@@ -44,7 +45,7 @@ const isSvg = (ext: string | undefined): boolean => ext === "svg";
 // Types for the service
 export interface TransformRequest {
   path: string;
-  userAgent: string;
+  /** The only request header that may change the output (see negotiate.ts) */
   acceptHeader?: string;
   context: Context;
   /**
@@ -90,7 +91,7 @@ export class TransformService {
    * Main transformation method that handles the complete flow
    */
   async transform(request: TransformRequest): Promise<TransformResult> {
-    const { path, userAgent, acceptHeader, sourceUrl } = request;
+    const { path, acceptHeader, sourceUrl } = request;
 
     try {
       // Parse path and parameters
@@ -153,9 +154,22 @@ export class TransformService {
 
       const cachedBuffer =
         cacheResult.cloudCacheBuffer ?? cacheResult.localCacheBuffer;
-      if (cachedBuffer) {
+      // An image entry whose bytes are not in its key's format was written by
+      // an older build; it is re-encoded below, which overwrites it.
+      const imageFormat = explicitImageFormat(effectiveParams.format);
+      const cachedIsValid =
+        !!cachedBuffer &&
+        (isVideo(ext) ||
+          (!!imageFormat && isEncodedAs(cachedBuffer, imageFormat)));
+      if (cachedBuffer && !cachedIsValid) {
+        logger.warn(
+          { filePath, format: effectiveParams.format },
+          "Cached image is not in its key's format, re-encoding",
+        );
+      }
+      if (cachedBuffer && cachedIsValid) {
         return asVariant(
-          this.formatCacheResponse(cachedBuffer, filePath, effectiveParams, ext),
+          this.formatCacheResponse(cachedBuffer, effectiveParams, ext),
         );
       }
 
@@ -168,8 +182,6 @@ export class TransformService {
           ext,
           effectiveParams,
           cachePath,
-          userAgent,
-          acceptHeader,
           sourceUrl,
         ),
       );
@@ -225,16 +237,13 @@ export class TransformService {
   }
 
   /**
-   * Strong validator for one variant: the file plus every parameter that
-   * shaped its bytes, the resolved format included. Hashed so the value is a
-   * valid entity-tag (no embedded quotes, ASCII only) and identical whether
-   * the variant was just encoded or read back from a cache.
+   * Strong validator: a hash of the bytes sent. A valid entity-tag (ASCII, no
+   * embedded quotes), the same whether the variant was just encoded or read
+   * back from a cache, distinct per variant, and it changes when a re-upload
+   * or a new encoder changes the bytes.
    */
-  private variantETag(filePath: string, effectiveParams: any): string {
-    const digest = createHash("sha1")
-      .update(`${filePath}\n${JSON.stringify(effectiveParams)}`)
-      .digest("base64url");
-    return `"${digest}"`;
+  private bytesETag(buffer: Buffer): string {
+    return `"${createHash("sha1").update(buffer).digest("base64url")}"`;
   }
 
   /**
@@ -276,13 +285,12 @@ export class TransformService {
    */
   private formatCacheResponse(
     buffer: Buffer,
-    filePath: string,
     effectiveParams: any,
     ext: string | undefined,
   ): TransformResult {
     const headers: Record<string, string> = {
       "Cache-Control": "public, max-age=31536000, must-revalidate",
-      ETag: this.variantETag(filePath, effectiveParams),
+      ETag: this.bytesETag(buffer),
       "Content-Length": buffer.length.toString(),
     };
 
@@ -321,8 +329,6 @@ export class TransformService {
     ext: string | undefined,
     effectiveParams: any,
     cachePath: string,
-    userAgent?: string,
-    acceptHeader?: string,
     sourceUrl?: string,
   ): Promise<TransformResult> {
     // Video transformations (non-thumbnail) are processed by the background
@@ -397,8 +403,6 @@ export class TransformService {
         const result = await this.processImageFile(
           sourcePath,
           effectiveParams,
-          userAgent,
-          acceptHeader,
         );
         buffer = result.buffer;
         contentType = result.contentType;
@@ -437,7 +441,7 @@ export class TransformService {
       const headers: Record<string, string> = {
         "Content-Length": buffer.length.toString(),
         "Cache-Control": "public, max-age=31536000, must-revalidate",
-        ETag: this.variantETag(filePath, effectiveParams),
+        ETag: this.bytesETag(buffer),
       };
 
       // Add optimization headers if available
@@ -475,20 +479,12 @@ export class TransformService {
   private async processImageFile(
     sourcePath: string,
     effectiveParams: any,
-    userAgent?: string,
-    acceptHeader?: string,
   ): Promise<{
     buffer: Buffer;
     contentType: string;
     optimizationResult?: any;
   }> {
-    return await processImage(
-      sourcePath,
-      effectiveParams,
-      userAgent,
-      acceptHeader,
-      this.compression,
-    );
+    return await processImage(sourcePath, effectiveParams, this.compression);
   }
 
   /**

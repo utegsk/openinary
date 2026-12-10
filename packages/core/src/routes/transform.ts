@@ -15,13 +15,11 @@ export function createTransformRoute(deps: RouteDeps) {
 
   t.get("/*", async (c) => {
     const path = c.req.path;
-    const userAgent = c.req.header("User-Agent") ?? "";
     const acceptHeader = c.req.header("Accept");
 
     try {
       const result = await transformService.transform({
         path,
-        userAgent,
         acceptHeader,
         context: c,
         sourceUrl: remoteSourceUrl(c),
@@ -44,8 +42,8 @@ export function createTransformRoute(deps: RouteDeps) {
       // Dropping it unconditionally trades that for the last line above -
       // a bare /t/<video> would stream the original with no length at all.
       //
-      // Vary is appended, not set: the CORS middleware has already written
-      // `Vary: Origin`, and replacing it would drop that half of the key.
+      // Vary is appended, not set, so it composes with any Vary another
+      // middleware writes (CORS adds `Origin` on the way out).
       Object.entries(result.headers).forEach(([key, value]) => {
         const name = key.toLowerCase();
         if (name === "content-length" && !result.stream) return;

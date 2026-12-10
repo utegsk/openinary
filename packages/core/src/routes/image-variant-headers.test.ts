@@ -187,3 +187,73 @@ test("a PNG negotiated for a legacy client stays PNG", async () => {
   assert.equal(sniff(body), "image/png");
   assert.ok(varyNames(res).includes("accept"));
 });
+
+test("a missing file answers 404 without Vary: Accept", async () => {
+  const get = server(memoryStorage({}));
+  const { res } = await get("/t/w_32/a/missing.jpg", { Accept: CHROME_ACCEPT });
+  assert.equal(res.status, 404);
+  assert.ok(!varyNames(res).includes("accept"));
+});
+
+test("a video f_ on an image source is negotiated, not mislabelled", async () => {
+  const get = server(memoryStorage({ "a/photo.jpg": jpeg }));
+  const { res, body } = await get("/t/w_32,f_mp4/a/photo.jpg", { Accept: "image/webp" });
+  assert.equal(res.headers.get("content-type"), "image/webp");
+  assert.equal(sniff(body), "image/webp");
+  assert.ok(varyNames(res).includes("accept"));
+});
+
+test("a legacy client gets a GIF as GIF and a transparent WebP as PNG", async () => {
+  // A 1x1, two-frame GIF (red, then blue), written by hand: the bundled sharp
+  // cannot assemble an animation. Each frame's LZW data is clear, index, end.
+  const frame = (lzw: number[]) => [
+    0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00, // 100 ms delay
+    0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, // 1x1 at 0,0
+    0x02, lzw.length, ...lzw, 0x00,
+  ];
+  const animated = Buffer.from([
+    ...Buffer.from("GIF89a"), 1, 0, 1, 0, 0x80, 0, 0,
+    0xff, 0x00, 0x00, 0x00, 0x00, 0xff, // palette: red, blue
+    0x21, 0xff, 0x0b, ...Buffer.from("NETSCAPE2.0"), 0x03, 0x01, 0, 0, 0x00,
+    ...frame([0x44, 0x01]),
+    ...frame([0x4c, 0x01]),
+    0x3b,
+  ]);
+  assert.equal((await sharp(animated, { animated: true }).metadata()).pages, 2);
+  const transparent = await sharp({
+    create: { width: 16, height: 16, channels: 4, background: "#0f00" },
+  })
+    .webp({ lossless: true })
+    .toBuffer();
+  const get = server(
+    memoryStorage({ "a/anim.gif": animated, "a/logo.webp": transparent }),
+  );
+
+  const gif = await get("/t/w_16/a/anim.gif", { Accept: "*/*" });
+  assert.equal(gif.res.headers.get("content-type"), "image/gif");
+  assert.equal(sniff(gif.body), "image/gif");
+  // Frames beyond the first are lost today for every f_ (transformImage opens
+  // sources without { animated: true }); that is outside this format check.
+
+  const png = await get("/t/w_16/a/logo.webp", { Accept: "image/png" });
+  assert.equal(png.res.headers.get("content-type"), "image/png");
+  assert.equal(sniff(png.body), "image/png");
+  assert.equal((await sharp(png.body).metadata()).hasAlpha, true);
+});
+
+test("a cache entry whose bytes are not in its key's format is re-encoded", async () => {
+  const storage = memoryStorage({ "a/photo.jpg": jpeg });
+  const get = server(storage);
+  const url = "/t/w_24/a/photo.jpg";
+  await get(url, { Accept: "image/avif" });
+
+  // What an older build's compression fallback left behind: the source's
+  // JPEG bytes under the AVIF key, in both caches.
+  for (const key of storage.cache.keys()) storage.cache.set(key, jpeg);
+  await rm("cache", { recursive: true, force: true });
+
+  const { res, body } = await get(url, { Accept: "image/avif" });
+  assert.equal(res.headers.get("content-type"), "image/avif");
+  assert.equal(sniff(body), "image/avif", "served re-encoded, not as stored");
+  assert.equal(sniff([...storage.cache.values()][0]), "image/avif", "entry repaired");
+});

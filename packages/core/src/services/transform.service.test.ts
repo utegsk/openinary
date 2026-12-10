@@ -35,7 +35,6 @@ test("a bare video URL serves the original and queues nothing", async () => {
 
   const result = await service.transform({
     path: "/t/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -53,7 +52,6 @@ test("a pending video transform answers 202 instead of the original", async () =
 
   const result = await service.transform({
     path: "/t/w_640,q_80/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -75,8 +73,7 @@ test("the 202 status URL resolves to the job the transform queued", async () => 
     (
       await service.transform({
         path: "/t/w_640,q_80/videos/clip.mp4",
-        userAgent: "",
-        context: {} as any,
+            context: {} as any,
       })
     ).buffer!.toString(),
   );
@@ -107,14 +104,12 @@ test("a cached video→image transform is served as an image, not video/mp4", as
 
   const image = await service.transform({
     path: "/t/f_avif/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(image.contentType, "image/avif");
 
   const video = await service.transform({
     path: "/t/w_640,q_80/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(video.contentType, "video/mp4");
@@ -125,7 +120,6 @@ test("q_auto opts a video into transformation", async () => {
 
   const result = await service.transform({
     path: "/t/q_auto/clip.mp4",
-    userAgent: "",
     context: {} as any,
   });
 
@@ -138,7 +132,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const glb = await service.transform({
     path: "/t/models/duck.glb",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(glb.stream, "glb original should be streamed");
@@ -146,7 +139,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const wav = await service.transform({
     path: "/t/audio/sfx.wav",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(wav.stream, "wav original should be streamed");
@@ -154,7 +146,6 @@ test("a bare audio/3D URL streams the original with its real content-type", asyn
 
   const pdf = await service.transform({
     path: "/t/docs/contract.pdf",
-    userAgent: "",
     context: {} as any,
   });
   assert.ok(pdf.stream, "pdf original should be streamed");
@@ -166,7 +157,6 @@ test("transform params on a non-transformable type 400 instead of serving or err
 
   const result = await service.transform({
     path: "/t/w_500/audio/sfx.wav",
-    userAgent: "",
     context: {} as any,
   });
 

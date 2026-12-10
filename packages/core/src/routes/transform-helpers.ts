@@ -340,8 +340,6 @@ export async function prepareSourceFile(
 export async function processImage(
   originalPath: string,
   params: ReturnType<typeof parseParams>,
-  userAgent: string | undefined,
-  acceptHeader: string | undefined,
   compression: Compression
 ): Promise<{ buffer: Buffer; contentType: string; optimizationResult?: any }> {
   // Basic processing with existing parameters
@@ -353,12 +351,12 @@ export async function processImage(
   await writeFile(tempOptimPath, basicBuffer);
 
   try {
-    // Advanced optimization
+    // params.format is always a concrete image format by now (resolved in
+    // TransformService), so this never falls back to browser detection: the
+    // output may depend on the request only through Accept, which is in Vary.
     const optimizationResult = await compression.optimizeForDelivery(
       tempOptimPath,
-      params,
-      userAgent,
-      acceptHeader
+      params
     );
 
     return {
@@ -374,7 +372,10 @@ export async function processImage(
     const format = explicitImageFormat(params.format);
     if (!format) throw error;
     logger.warn({ error: serializeError(error), originalPath }, "Advanced compression failed, encoding the basic transform directly");
-    const buffer = await sharp(basicBuffer).toFormat(format).toBuffer();
+    const quality = Number.parseInt(String(params.quality), 10);
+    const buffer = await sharp(basicBuffer, { animated: true })
+      .toFormat(format, Number.isFinite(quality) ? { quality } : {})
+      .toBuffer();
     return { buffer, contentType: `image/${format}` };
   } finally {
     await unlink(tempOptimPath).catch(() => {});

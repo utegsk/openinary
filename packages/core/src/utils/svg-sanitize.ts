@@ -1,0 +1,341 @@
+import { XMLParser, XMLValidator } from "fast-xml-parser";
+
+/**
+ * SVG is markup: served inline it can run script on the origin that serves it,
+ * and a site that inlines it into its own HTML runs it there too. So an SVG is
+ * only stored after it has been parsed and rewritten from a strict subset:
+ *
+ * - elements: an allowlist of SVG drawing, paint-server, filter, text and
+ *   animation elements. Anything else (script, foreignObject, HTML, any
+ *   namespaced element) is dropped with its whole subtree.
+ * - attributes: event handlers (`on*`), foreign namespaces and anything whose
+ *   value is a `javascript:`-style URL are dropped. `href`/`xlink:href` may
+ *   only point inside the document (`#id`), plus raster `data:` images on
+ *   `<image>`/`<feImage>`. A `<use>` that points anywhere else is removed.
+ * - CSS (`<style>` and `style=""`): `@import` is removed and `url()` that
+ *   leaves the document becomes `none`. CSS with escapes is dropped outright,
+ *   since escapes are how `url(` and `@import` get hidden.
+ * - SMIL animations that target `href` or an event handler are removed, so
+ *   `<set attributeName="href" to="javascript:...">` can't re-add a link.
+ * - comments, processing instructions and the DOCTYPE are not carried over;
+ *   a DOCTYPE with an internal subset (entity declarations) is rejected.
+ *
+ * The output is serialised by this module from the parsed tree, with every
+ * text and attribute value escaped, so what is stored is exactly what passed
+ * these checks - never the input with bits cut out of it.
+ */
+
+export const SVG_NS = "http://www.w3.org/2000/svg";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+/** How far into the file the prolog may run before the `<svg` root. */
+export const SVG_SNIFF_BYTES = 4096;
+
+export class SvgSanitizeError extends Error {}
+
+const ALLOWED_ELEMENTS = new Set([
+  "svg", "g", "defs", "symbol", "use", "switch", "a", "title", "desc", "metadata",
+  "view", "style",
+  // shapes
+  "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image",
+  // text
+  "text", "tspan", "textPath",
+  // paint servers, clipping, masking, markers
+  "linearGradient", "radialGradient", "stop", "pattern", "clipPath", "mask",
+  "marker",
+  // filters
+  "filter", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite",
+  "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+  "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG",
+  "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode",
+  "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+  "feSpotLight", "feTile", "feTurbulence",
+  // animation (guarded below)
+  "animate", "animateMotion", "animateTransform", "set", "mpath",
+]);
+
+const ANIMATION_ELEMENTS = new Set([
+  "animate", "animateMotion", "animateTransform", "set",
+]);
+
+/** Elements whose href may also be an embedded raster image. */
+const IMAGE_ELEMENTS = new Set(["image", "feImage"]);
+
+/** The only namespaced attributes kept. Everything else with a prefix goes. */
+const ALLOWED_PREFIXED_ATTRS = new Set([
+  "xlink:href", "xml:space", "xml:lang", "xmlns:xlink",
+]);
+
+const NAME = /^[A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?$/;
+const RASTER_DATA_URI =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=]*$/i;
+
+/** Whitespace and control characters a browser ignores inside a URL scheme. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: that is the point
+const URL_IGNORED = /[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200f\u2028\u2029\u205f\u3000\ufeff]/g;
+const DANGEROUS_SCHEME = /(?:javascript|vbscript|livescript):|data:text\/html/i;
+
+/**
+ * Whether the document's root element is `<svg>`: skips a BOM, whitespace, the
+ * XML declaration, processing instructions, comments and a DOCTYPE without an
+ * internal subset, then expects `<svg`. An HTML document, or anything whose
+ * prolog does not end within `head`, is not an SVG.
+ */
+export function isSvgDocument(head: Buffer): boolean {
+  let text = head.toString("utf8");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let i = 0;
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    const rest = text.slice(i, i + 9);
+    let end: number;
+    if (rest.startsWith("<?")) {
+      end = text.indexOf("?>", i);
+      if (end === -1) return false;
+      i = end + 2;
+    } else if (rest.startsWith("<!--")) {
+      end = text.indexOf("-->", i + 4);
+      if (end === -1) return false;
+      i = end + 3;
+    } else if (rest.toUpperCase() === "<!DOCTYPE") {
+      end = text.indexOf(">", i);
+      if (end === -1) return false;
+      const doctype = text.slice(i, end);
+      // An SVG's DOCTYPE names svg; <!DOCTYPE html> is an HTML page.
+      if (!/^<!DOCTYPE\s+svg(?:\s|$)/i.test(doctype)) return false;
+      // An internal subset declares entities: billion laughs, external
+      // entity loads. No legitimate SVG needs one.
+      if (doctype.includes("[")) return false;
+      i = end + 1;
+    } else {
+      break;
+    }
+  }
+  return /^<svg[\s/>]/.test(text.slice(i, i + 5));
+}
+
+/** Decodes the five XML entities and numeric references; leaves others raw. */
+function decodeEntities(value: string): string {
+  return value.replace(
+    /&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi,
+    (match, hex: string, dec: string, named: string) => {
+      if (named) {
+        return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[
+          named.toLowerCase() as "amp"
+        ];
+      }
+      const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
+      // Not a valid XML character: keep the reference as text, escaped later.
+      if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+        return match;
+      }
+      return String.fromCodePoint(code);
+    },
+  );
+}
+
+const escapeText = (value: string): string =>
+  value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const escapeAttr = (value: string): string =>
+  escapeText(value).replace(/"/g, "&quot;");
+
+const isLocalRef = (target: string): boolean => target.startsWith("#");
+
+/** A url() / href target, normalised the way a browser reads its scheme. */
+const urlTarget = (raw: string): string => raw.replace(URL_IGNORED, "");
+
+/** Every url(...) in a value points inside the document (or is a raster image). */
+function urlsAreLocal(value: string): boolean {
+  for (const m of value.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) {
+    const target = urlTarget(m[2]);
+    if (!isLocalRef(target) && !RASTER_DATA_URI.test(target)) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns CSS that can neither load anything from outside the document nor
+ * run script, or null when it cannot be made so safely.
+ */
+function sanitizeCss(css: string): string | null {
+  if (css.includes("\\")) return null; // escapes hide url( and @import
+  if (DANGEROUS_SCHEME.test(css.replace(URL_IGNORED, ""))) return null;
+  if (/expression\s*\(|-moz-binding|behavior\s*:/i.test(css)) return null;
+  // Functions that take a bare string URL, outside url().
+  if (/image-set\s*\(|\bimage\s*\(|cross-fade\s*\(|\belement\s*\(/i.test(css)) {
+    return null;
+  }
+  return css
+    .replace(/@import[^;]*;?/gi, "")
+    .replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi, (match, _q, raw: string) => {
+      const target = urlTarget(raw);
+      return isLocalRef(target) || RASTER_DATA_URI.test(target) ? match : "none";
+    });
+}
+
+type XmlNode = Record<string, unknown> & { ":@"?: Record<string, string> };
+
+const parser = new XMLParser({
+  preserveOrder: true,
+  ignoreAttributes: false,
+  attributeNamePrefix: "",
+  allowBooleanAttributes: false,
+  parseAttributeValue: false,
+  parseTagValue: false,
+  trimValues: false,
+  // Entities are decoded here, not by the parser, so that numeric references
+  // (javascript&#58;) are seen decoded by every check below.
+  processEntities: false,
+  htmlEntities: false,
+  ignoreDeclaration: true,
+  ignorePiTags: true,
+  commentPropName: "#comment",
+  cdataPropName: "#cdata",
+});
+
+const tagOf = (node: XmlNode): string | undefined =>
+  Object.keys(node).find((k) => k !== ":@");
+
+class Serializer {
+  usesXlink = false;
+
+  /** Text content of a node list (text and CDATA), decoded. */
+  private textOf(children: XmlNode[]): string {
+    return children
+      .map((child) => {
+        const tag = tagOf(child);
+        if (tag === "#text") return decodeEntities(String(child[tag]));
+        if (tag === "#cdata") return this.textOf(child[tag] as XmlNode[]);
+        return "";
+      })
+      .join("");
+  }
+
+  nodes(children: XmlNode[]): string {
+    return children.map((child) => this.node(child)).join("");
+  }
+
+  node(node: XmlNode): string {
+    const tag = tagOf(node);
+    if (!tag || tag === "#comment") return "";
+    if (tag === "#text") return escapeText(decodeEntities(String(node[tag])));
+    if (tag === "#cdata") return escapeText(this.textOf(node[tag] as XmlNode[]));
+    return this.element(tag, (node[":@"] ?? {}) as Record<string, string>, node[tag] as XmlNode[]);
+  }
+
+  element(
+    tag: string,
+    rawAttrs: Record<string, string>,
+    children: XmlNode[],
+    isRoot = false,
+  ): string {
+    if (!ALLOWED_ELEMENTS.has(tag)) return "";
+
+    const attrs = new Map<string, string>();
+    for (const [name, raw] of Object.entries(rawAttrs)) {
+      attrs.set(name, decodeEntities(String(raw)));
+    }
+
+    // A default-namespace switch turns everything below into HTML or MathML.
+    const xmlns = attrs.get("xmlns");
+    if (xmlns !== undefined && xmlns !== SVG_NS) return "";
+
+    if (ANIMATION_ELEMENTS.has(tag)) {
+      const target = (attrs.get("attributeName") ?? "").trim();
+      if (/^(?:xlink:)?href$/i.test(target) || /^on/i.test(target)) return "";
+    }
+
+    const kept: [string, string][] = [];
+    for (const [name, value] of attrs) {
+      const safe = this.attribute(tag, name, value);
+      if (safe === "drop-element") return "";
+      if (safe !== null) kept.push([name, safe]);
+    }
+
+    let body: string;
+    if (tag === "style") {
+      const css = sanitizeCss(this.textOf(children));
+      if (css === null) return "";
+      body = escapeText(css);
+    } else {
+      body = this.nodes(children);
+    }
+
+    if (isRoot) {
+      if (!kept.some(([n]) => n === "xmlns")) kept.unshift(["xmlns", SVG_NS]);
+      if (this.usesXlink && !kept.some(([n]) => n === "xmlns:xlink")) {
+        kept.push(["xmlns:xlink", XLINK_NS]);
+      }
+    }
+
+    const open = `<${tag}${kept.map(([n, v]) => ` ${n}="${escapeAttr(v)}"`).join("")}`;
+    return body ? `${open}>${body}</${tag}>` : `${open}/>`;
+  }
+
+  /** The value to keep, null to drop the attribute, or "drop-element". */
+  attribute(tag: string, name: string, value: string): string | null | "drop-element" {
+    if (!NAME.test(name)) return null;
+    if (/^on/i.test(name)) return null;
+    if (name.includes(":") && !ALLOWED_PREFIXED_ATTRS.has(name)) return null;
+    if (name === "xmlns:xlink" && value !== XLINK_NS) return null;
+
+    if (name === "href" || name === "xlink:href") {
+      const target = urlTarget(value);
+      const ok =
+        isLocalRef(target) ||
+        (IMAGE_ELEMENTS.has(tag) && RASTER_DATA_URI.test(target));
+      if (!ok) return tag === "use" ? "drop-element" : null;
+      if (name === "xlink:href") this.usesXlink = true;
+      return value;
+    }
+
+    if (name === "style") return sanitizeCss(value);
+
+    if (DANGEROUS_SCHEME.test(value.replace(URL_IGNORED, ""))) return null;
+    if (/url\s*\(/i.test(value) && !urlsAreLocal(value)) return null;
+    return value;
+  }
+}
+
+/**
+ * Parses an SVG and returns a rewritten copy that keeps only the safe subset
+ * described at the top of this file. Throws SvgSanitizeError when the input is
+ * not a well-formed SVG document - it is never stored half-cleaned.
+ */
+export function sanitizeSvg(input: Buffer): Buffer {
+  let text = input.toString("utf8");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+
+  if (!isSvgDocument(Buffer.from(text.slice(0, SVG_SNIFF_BYTES)))) {
+    throw new SvgSanitizeError("Not an SVG document");
+  }
+  if (/<!ENTITY/i.test(text)) {
+    throw new SvgSanitizeError("SVG declares entities");
+  }
+  const valid = XMLValidator.validate(text, { allowBooleanAttributes: false });
+  if (valid !== true) {
+    throw new SvgSanitizeError(`SVG is not well-formed XML: ${valid.err.msg}`);
+  }
+
+  const roots = (parser.parse(text) as XmlNode[]).filter((node) => {
+    const tag = tagOf(node);
+    if (tag === "#comment") return false;
+    if (tag === "#text") return String(node[tag]).trim() !== "";
+    return true;
+  });
+  const root = roots[0];
+  if (roots.length !== 1 || tagOf(root) !== "svg") {
+    throw new SvgSanitizeError("SVG must have a single <svg> root element");
+  }
+
+  const serializer = new Serializer();
+  const out = serializer.element(
+    "svg",
+    (root[":@"] ?? {}) as Record<string, string>,
+    root.svg as XmlNode[],
+    true,
+  );
+  if (!out) throw new SvgSanitizeError("SVG root element was rejected");
+  return Buffer.from(out, "utf8");
+}

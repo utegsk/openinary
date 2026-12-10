@@ -98,18 +98,27 @@ Videos also apply fixed limits: 720p maximum when you request no explicit `w` or
 
 ## Pass-through formats
 
-Audio, 3D and PDF files are stored and delivered, never transformed. Request them with no transformation segment and the stored bytes come back untouched, as in `GET /t/audio/podcast.mp3`, `GET /t/models/duck.glb` or `GET /t/docs/contract.pdf`.
+Audio, 3D, font and PDF files are stored and delivered, never transformed. Request them with no transformation segment and the stored bytes come back untouched, as in `GET /t/audio/podcast.mp3`, `GET /t/models/duck.glb` or `GET /t/docs/contract.pdf`.
 
 | Kind | Extensions |
 | --- | --- |
 | Audio | `wav` `mp3` `ogg` |
 | 3D | `glb` `gltf` |
+| Font | `woff2` `woff` `ttf` `otf` |
 | Document | `pdf` |
 | Encrypted | `enc` |
+
+Fonts are accepted by their magic bytes and delivered with their `font/*` type and `Access-Control-Allow-Origin: *`, so a site on another origin can load them with `@font-face`.
 
 Encrypted files (`enc`) are ciphertext produced by your application. Openinary never decrypts them: they are delivered as `application/octet-stream` with `Content-Disposition: attachment` and `Cache-Control: private, no-store`, and only to a request carrying a valid API key (`Authorization: Bearer <key>`) or dashboard session. Without one, `/t/` and `/download/` answer `401`, and folder ZIPs leave them out.
 
 Adding parameters to one returns `400` rather than the original, so a "resized" variant that is really the untouched file never gets cached.
+
+## SVG
+
+SVG uploads are parsed and rewritten before they are stored: `<script>`, `<foreignObject>`, event handlers (`on*`), `javascript:` and external links, `<use>` that points outside the file, `@import` and external `url()` in CSS are removed. A file that is not a well-formed SVG document is rejected.
+
+A bare `/t/brand/logo.svg` returns the stored SVG as `image/svg+xml` with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox`, so opening it directly runs nothing on Openinary's origin. Add parameters (`/t/w_200/brand/logo.svg`) to get a raster image instead.
 
 ## Response
 

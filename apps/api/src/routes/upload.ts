@@ -12,6 +12,7 @@ import {
   stripUrlHostile,
   validateUploadFileType,
   validateUploadContent,
+  sanitizeUploadContent,
   allowedUploadExtensions,
   logger,
   serializeError,
@@ -451,15 +452,28 @@ export function createUploadRoute(deps: RouteDeps) {
         try {
           // Convert File to Buffer
           const arrayBuffer = await file.arrayBuffer();
-          const buffer = Buffer.from(arrayBuffer);
+          const uploadedBuffer = Buffer.from(arrayBuffer);
 
           // Validate the bytes, not just what the client called them. Checked
           // before normalizeUploadFormat so the signature is matched against
           // the file as uploaded (heic is transcoded below).
-          if (!validateUploadContent(filename, buffer)) {
+          if (!validateUploadContent(filename, uploadedBuffer)) {
             failedUploads.push({
               filename: rawSanitizedPath,
               error: `File content does not match its ${path.extname(filename).toLowerCase() || "file"} type`,
+            });
+            continue;
+          }
+
+          // Markup types (svg) are stored as their sanitised rewrite, never as
+          // uploaded. A file that can't be made safe is rejected, not stored.
+          let buffer: Buffer;
+          try {
+            buffer = sanitizeUploadContent(filename, uploadedBuffer);
+          } catch (error) {
+            failedUploads.push({
+              filename: rawSanitizedPath,
+              error: `File could not be sanitised: ${error instanceof Error ? error.message : String(error)}`,
             });
             continue;
           }

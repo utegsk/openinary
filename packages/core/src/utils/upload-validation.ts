@@ -1,4 +1,5 @@
 import path from "path";
+import { SVG_SNIFF_BYTES, isSvgDocument, sanitizeSvg } from "./svg-sanitize";
 
 /**
  * Single source of truth for the media types Openinary handles: what it accepts
@@ -7,10 +8,14 @@ import path from "path";
  * they cannot drift.
  *
  * Consumed by the OSS API and the SaaS so their whitelists cannot diverge.
- * Deliberately excludes svg (stored-XSS vector when served inline). Images and
- * videos go through the transform pipeline; audio, 3D and documents (pdf) are
- * stored and served as opaque originals (no transform pipeline). Encrypted
- * files (enc) are opaque too, and are only ever served as a download.
+ * Images and videos go through the transform pipeline; audio, 3D, fonts and
+ * documents (pdf) are stored and served as opaque originals (no transform
+ * pipeline). Encrypted files (enc) are opaque too, and are only ever served as
+ * a download.
+ *
+ * SVG is markup, so it is the one type that is rewritten on the way in
+ * (`sanitize`, see svg-sanitize.ts) and served with a CSP sandbox on the way
+ * out (`deliveryHeaders`): stored-XSS is closed at both ends.
  */
 interface MediaType {
   /** canonical extension, no dot, lowercase */
@@ -31,7 +36,19 @@ interface MediaType {
    * attachment. For bytes Openinary cannot vouch for (ciphertext).
    */
   downloadOnly?: boolean;
+  /** How many leading bytes `matches` needs to see (default SNIFF_BYTES). */
+  sniffBytes?: number;
+  /**
+   * Rewrites the upload into the form that is stored. Throws when the file
+   * cannot be made safe; the upload is then rejected, never stored as-is.
+   */
+  sanitize?: (content: Buffer) => Buffer;
+  /** Extra headers every delivery of this type carries. */
+  deliveryHeaders?: Readonly<Record<string, string>>;
 }
+
+/** Enough for every binary signature below; JSON needs slack for whitespace. */
+const SNIFF_BYTES = 64;
 
 /** ASCII marker at a fixed offset, e.g. "RIFF" at 0 or "ftyp" at 4. */
 const marker = (head: Buffer, offset: number, text: string): boolean =>
@@ -67,6 +84,31 @@ const jsonObject = (head: Buffer): boolean => {
   return text.trimStart().startsWith("{");
 };
 
+/**
+ * sfnt container, shared by .ttf and .otf: either extension may hold either
+ * outline flavour - TrueType (0x00010000, or Apple's "true") or CFF ("OTTO").
+ */
+const sfnt = (head: Buffer): boolean =>
+  marker(head, 0, "\x00\x01\x00\x00") ||
+  marker(head, 0, "OTTO") ||
+  marker(head, 0, "true");
+
+/**
+ * Cross-origin @font-face needs CORS: without it the browser downloads the
+ * font and refuses to use it. Fonts are public, credential-less resources.
+ */
+const FONT_DELIVERY = { "Access-Control-Allow-Origin": "*" } as const;
+
+/**
+ * Even sanitised, an SVG opened directly is a document on our origin. This CSP
+ * lets it draw (inline styles, embedded raster images) and nothing else:
+ * no script, no network, and `sandbox` gives it an opaque origin so it could
+ * not reach the dashboard's cookies or storage even if something slipped by.
+ * It has no effect when the SVG is used through <img> or CSS.
+ */
+export const SVG_DELIVERY_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
 const MEDIA_TYPES: readonly MediaType[] = [
   // Images
   { ext: "jpg", aliases: ["jpeg"], contentType: "image/jpeg", uploadMimes: ["image/jpeg"],
@@ -82,6 +124,9 @@ const MEDIA_TYPES: readonly MediaType[] = [
   { ext: "heic", aliases: ["heif"], contentType: "image/heic",
     uploadMimes: ["image/heic", "image/heif"],
     matches: isoBmff },
+  { ext: "svg", contentType: "image/svg+xml", uploadMimes: ["image/svg+xml"],
+    sniffBytes: SVG_SNIFF_BYTES, matches: isSvgDocument, sanitize: sanitizeSvg,
+    deliveryHeaders: { "Content-Security-Policy": SVG_DELIVERY_CSP } },
   { ext: "psd", contentType: "image/vnd.adobe.photoshop",
     uploadMimes: ["image/vnd.adobe.photoshop", "application/octet-stream"],
     matches: (h) => marker(h, 0, "8BPS") },
@@ -111,6 +156,26 @@ const MEDIA_TYPES: readonly MediaType[] = [
   { ext: "gltf", contentType: "model/gltf+json",
     uploadMimes: ["model/gltf+json", "application/octet-stream"],
     matches: jsonObject },
+  // Web fonts (stored + delivered as originals). Browsers and OSes disagree
+  // on font MIME types and often send none at all, hence the legacy names and
+  // octet-stream - the magic bytes are what actually decides.
+  { ext: "woff2", contentType: "font/woff2",
+    uploadMimes: ["font/woff2", "application/font-woff2", "application/octet-stream"],
+    matches: (h) => marker(h, 0, "wOF2"), deliveryHeaders: FONT_DELIVERY },
+  { ext: "woff", contentType: "font/woff",
+    uploadMimes: ["font/woff", "application/font-woff", "application/x-font-woff",
+      "application/octet-stream"],
+    matches: (h) => marker(h, 0, "wOFF"), deliveryHeaders: FONT_DELIVERY },
+  { ext: "ttf", contentType: "font/ttf",
+    uploadMimes: ["font/ttf", "font/sfnt", "application/x-font-ttf",
+      "application/x-font-truetype", "application/font-sfnt",
+      "application/octet-stream"],
+    matches: sfnt, deliveryHeaders: FONT_DELIVERY },
+  { ext: "otf", contentType: "font/otf",
+    uploadMimes: ["font/otf", "font/sfnt", "application/x-font-opentype",
+      "application/vnd.ms-opentype", "application/font-sfnt",
+      "application/octet-stream"],
+    matches: sfnt, deliveryHeaders: FONT_DELIVERY },
   // Documents (stored + delivered as originals)
   { ext: "pdf", contentType: "application/pdf", uploadMimes: ["application/pdf"],
     matches: (h) => marker(h, 0, "%PDF-") },
@@ -234,9 +299,28 @@ export function validateUploadContent(
   if (!type) {
     return true; // unknown extension: validateUploadFileType already rejected it
   }
-  // 64 bytes covers every signature above; JSON detection needs a little slack
-  // for leading whitespace.
-  return type.matches(content.subarray(0, 64));
+  return type.matches(content.subarray(0, type.sniffBytes ?? SNIFF_BYTES));
+}
+
+/**
+ * The bytes to store for an upload that passed validateUploadContent: the
+ * upload itself, or for a type with a sanitiser (svg) its rewritten form.
+ * Throws when the file cannot be made safe - reject the upload then.
+ */
+export function sanitizeUploadContent(filename: string, content: Buffer): Buffer {
+  const ext = path.extname(filename).toLowerCase().replace(/^\./, "");
+  const sanitize = TYPE_BY_EXT.get(ext)?.sanitize;
+  return sanitize ? sanitize(content) : content;
+}
+
+/**
+ * Headers a delivery of this extension must carry on top of the usual ones
+ * (the SVG sandbox CSP, CORS for fonts). Empty for every other type.
+ */
+export function deliveryHeadersForExt(
+  ext: string | undefined,
+): Readonly<Record<string, string>> {
+  return (ext && TYPE_BY_EXT.get(ext.toLowerCase())?.deliveryHeaders) || {};
 }
 
 /**

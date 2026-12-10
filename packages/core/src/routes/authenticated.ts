@@ -8,7 +8,11 @@ import {
   sanitizeFilePath,
 } from "../utils/signature";
 import { isTransformSegment } from "../utils/parser";
-import { contentTypeForExt, isDownloadOnlyExt } from "../utils/upload-validation";
+import {
+  contentTypeForExt,
+  deliveryHeadersForExt,
+  isDownloadOnlyExt,
+} from "../utils/upload-validation";
 
 // Get API_SECRET from environment variables
 const API_SECRET = process.env.API_SECRET;
@@ -136,6 +140,15 @@ export function createAuthenticatedRoute(deps: RouteDeps) {
       // allowed to become HTML in the browser. The signature gates who can
       // request a URL, not what the stored bytes are.
       c.header("X-Content-Type-Options", "nosniff");
+
+      // Per-type delivery headers from the shared media table: the sandbox
+      // CSP that keeps a directly opened SVG from running anything on this
+      // origin, and the CORS header cross-origin @font-face needs.
+      for (const [key, value] of Object.entries(
+        deliveryHeadersForExt(sanitizedFilePath.split(".").pop()),
+      )) {
+        c.header(key, value);
+      }
 
       // Encrypted (.enc) bytes are opaque to us: never let the browser try to
       // render them, only save them. Delivery requires an API key, so the

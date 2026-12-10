@@ -2,7 +2,11 @@ import { Hono } from "hono";
 import { TransformService } from "../services/transform.service";
 import type { RouteDeps } from "../config/deps";
 import { remoteSourceUrl } from "./transform-helpers";
-import { contentTypeForExt, isDownloadOnlyExt } from "../utils/upload-validation";
+import {
+  contentTypeForExt,
+  deliveryHeadersForExt,
+  isDownloadOnlyExt,
+} from "../utils/upload-validation";
 import logger, { serializeError } from "../utils/logger";
 
 export function createTransformRoute(deps: RouteDeps) {
@@ -50,6 +54,15 @@ export function createTransformRoute(deps: RouteDeps) {
       // transformed ones are re-encoded and safe already, but the header costs
       // nothing and this way no delivery path is left uncovered.
       c.header("X-Content-Type-Options", "nosniff");
+
+      // Per-type delivery headers from the shared media table: the sandbox
+      // CSP that keeps a directly opened SVG from running anything on this
+      // origin, and the CORS header cross-origin @font-face needs.
+      for (const [key, value] of Object.entries(
+        deliveryHeadersForExt(path.split(".").pop()),
+      )) {
+        c.header(key, value);
+      }
 
       // Encrypted (.enc) bytes are opaque to us: never let the browser try to
       // render them, only save them. Delivery requires an API key, so the

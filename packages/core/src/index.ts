@@ -58,6 +58,8 @@ export {
   stripUrlHostile,
   validateUploadFileType,
   validateUploadContent,
+  sanitizeUploadContent,
+  deliveryHeadersForExt,
   contentTypeForExt,
   allowedUploadExtensions,
   isDownloadOnlyExt,

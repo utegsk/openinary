@@ -174,3 +174,39 @@ test("transform params on a non-transformable type 400 instead of serving or err
   assert.equal(result.stream, undefined, "must not fall back to the original");
   assert.match(result.buffer!.toString(), /audio\/sfx\.wav/);
 });
+
+test("a bare svg URL streams the stored original; transform params rasterise it", async () => {
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">' +
+      '<rect width="40" height="20" fill="#c00"/></svg>',
+  );
+  const storage = {
+    ...fakeStorage(),
+    downloadOriginal: async () => svg,
+    upload: async () => {},
+  };
+  const service = new TransformService(storage, fakeQueue());
+
+  // The original, not an auto-picked raster format: a bare image URL would
+  // get one, an svg must not.
+  const original = await service.transform({
+    path: "/t/brand/logo.svg",
+    userAgent: "",
+    acceptHeader: "image/avif,image/webp,*/*",
+    context: {} as any,
+  });
+  assert.ok(original.stream, "svg original should be streamed");
+  assert.equal(original.contentType, "image/svg+xml");
+
+  const raster = await service.transform({
+    path: "/t/w_20,f_png/brand/logo.svg",
+    userAgent: "",
+    context: {} as any,
+  });
+  assert.equal(raster.status, undefined);
+  assert.equal(raster.contentType, "image/png");
+  const sharp = (await import("sharp")).default;
+  const meta = await sharp(raster.buffer!).metadata();
+  assert.equal(meta.format, "png");
+  assert.equal(meta.width, 20);
+});

@@ -26,6 +26,16 @@ import {
 const isVideo = (ext: string | undefined): ext is string =>
   !!ext && VIDEO_FORMATS.has(ext);
 
+/** Raster images: a bare URL still gets an auto-selected output format. */
+const isRasterImage = (ext: string | undefined): boolean =>
+  !!ext?.match(/jpe?g|png|webp|avif|gif|psd/);
+
+/**
+ * SVG is served as its (sanitised) original on a bare URL and rasterised by
+ * sharp only when the URL carries transform parameters.
+ */
+const isSvg = (ext: string | undefined): boolean => ext === "svg";
+
 // Types for the service
 export interface TransformRequest {
   path: string;
@@ -186,8 +196,12 @@ export class TransformService {
     let effectiveParams = { ...params };
     let cachePath = getCachePath(path);
 
-    // Determine optimal format if not explicitly specified
-    if (!params.format && ext?.match(/jpe?g|png|webp|avif|gif|psd/)) {
+    // Determine optimal format if not explicitly specified. An SVG only gets
+    // one once it is being rasterised: its bare URL is the original, and a
+    // rasterised one must carry its format in the cache key like any image.
+    const rasterising =
+      isRasterImage(ext) || (isSvg(ext) && Object.keys(params).length > 0);
+    if (!params.format && rasterising) {
       const optimalFormat = this.compression.determineOptimalFormatForCache(
         userAgent,
         acceptHeader,
@@ -313,7 +327,7 @@ export class TransformService {
       );
     }
 
-    const isTransformableImage = !!ext?.match(/jpe?g|png|webp|avif|gif|psd/);
+    const isTransformableImage = isRasterImage(ext) || isSvg(ext);
 
     // Reached only when effectiveParams is non-empty - the bare-URL case
     // short-circuits to streamOriginal above. A transform was requested on a

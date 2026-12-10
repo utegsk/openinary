@@ -5,7 +5,7 @@ import path from "path";
 import logger, { serializeError } from "../utils/logger";
 import { deleteAssetCompletely } from "../utils/asset-deletion";
 import { getUniqueFilePath } from "../utils/get-unique-file-path";
-import { stripUrlHostile } from "../utils/upload-validation";
+import { contentTypeForExt, stripUrlHostile } from "../utils/upload-validation";
 import { deleteCachedFiles, getCacheSize, clearAllCache } from "../utils/cache";
 import { sumTreeSize, type StorageNode } from "../utils/storage-tree";
 import {
@@ -700,6 +700,20 @@ export function createStorageRoute(deps: RouteDeps) {
     const dir = path.posix.dirname(filePath);
     const newPath = dir === "." ? newName : `${dir}/${newName}`;
 
+    // A file's bytes were validated - and an SVG's rewritten - for the type
+    // its extension named at upload. Renaming it into another type would
+    // serve those bytes as something they were never checked to be, e.g. an
+    // .enc (any bytes) renamed to .svg. Folders carry no type of their own.
+    // The extension is read the way delivery reads it (everything after the
+    // last dot), not with path.extname, which calls ".svg" extension-less.
+    const extOf = (p: string): string => {
+      const name = path.posix.basename(p);
+      const dot = name.lastIndexOf(".");
+      return dot === -1 ? "" : name.slice(dot + 1);
+    };
+    const typeChanges =
+      contentTypeForExt(extOf(filePath)) !== contentTypeForExt(extOf(newPath));
+
     try {
       const isFile = await pathExists(filePath);
       const isFolder = !isFile && (await isDirectoryPath(filePath));
@@ -708,6 +722,16 @@ export function createStorageRoute(deps: RouteDeps) {
         return c.json(
           { error: "Not found", message: "File or folder not found" },
           404,
+        );
+      }
+
+      if (isFile && typeChanges) {
+        return c.json(
+          {
+            error: "Bad request",
+            message: "Renaming can't change a file's type. Upload it again instead.",
+          },
+          400,
         );
       }
 

@@ -203,3 +203,137 @@ test("transform params on a non-transformable type are a 400 on both routes", as
     TransformService.prototype.transform = original;
   }
 });
+
+// SVG is markup and fonts are fetched cross-origin, so both carry headers no
+// other type does. They come from the shared media table and have to reach
+// every delivery path, signed or not.
+
+const SVG_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
+const streamOf = (bytes: Uint8Array | Buffer): ReadableStream<Uint8Array> =>
+  new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new Uint8Array(bytes));
+      c.close();
+    },
+  });
+
+test("an svg original is sandboxed on both routes", async () => {
+  const result = () => ({
+    stream: streamOf(Buffer.from("<svg/>")),
+    contentType: "image/svg+xml",
+    headers: {},
+  });
+  for (const headers of [
+    await headersFor(result(), "/t/brand/logo.svg"),
+    await authenticatedHeadersFor(result(), "brand/logo.svg"),
+  ]) {
+    assert.equal(headers.get("content-type"), "image/svg+xml");
+    assert.equal(headers.get("x-content-type-options"), "nosniff");
+    assert.equal(headers.get("content-security-policy"), SVG_CSP);
+  }
+
+  // no other type gets the SVG policy
+  const png = await headersFor(
+    { buffer: Buffer.from("png"), contentType: "image/png", headers: {} },
+    "/t/photo.png",
+  );
+  assert.equal(png.get("content-security-policy"), null);
+});
+
+test("fonts are delivered CORS-open with their font/* type", async () => {
+  for (const [file, type] of [
+    ["fonts/Inter.woff2", "font/woff2"],
+    ["fonts/Inter.woff", "font/woff"],
+    ["fonts/Inter.ttf", "font/ttf"],
+    ["fonts/Inter.otf", "font/otf"],
+  ] as const) {
+    const result = () => ({
+      stream: streamOf(Buffer.from("wOF2")),
+      contentType: "",
+      headers: {},
+    });
+    for (const headers of [
+      await headersFor(result(), `/t/${file}`),
+      await authenticatedHeadersFor(result(), file),
+    ]) {
+      assert.equal(headers.get("access-control-allow-origin"), "*", file);
+      assert.equal(headers.get("content-type"), type, file);
+      assert.equal(headers.get("x-content-type-options"), "nosniff", file);
+    }
+  }
+});
+
+test("an uploaded svg with a <script> is delivered stripped and sandboxed", async () => {
+  const { sanitizeUploadContent } = await import("../utils/upload-validation");
+  const uploaded = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(document.cookie)">' +
+      "<script>alert(document.domain)</script>" +
+      '<circle cx="5" cy="5" r="4"/></svg>',
+  );
+  // What the upload route stores...
+  const stored = sanitizeUploadContent("brand/logo.svg", uploaded);
+
+  // ...and what a direct visit to its bare URL gets back, through the real
+  // TransformService rather than a stubbed result.
+  const storage = {
+    existsOriginal: async () => true,
+    exists: async () => false,
+    downloadOriginalStream: async () => ({
+      stream: streamOf(stored),
+      contentLength: stored.length,
+    }),
+  };
+  const app = new Hono();
+  app.route(
+    "/t",
+    createTransformRoute({ ...deps(), storage } as any),
+  );
+  const response = await app.request("/t/brand/logo.svg");
+
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/svg+xml");
+  assert.equal(response.headers.get("content-security-policy"), SVG_CSP);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const body = await response.text();
+  assert.equal(
+    body,
+    '<svg xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="5" r="4"/></svg>',
+  );
+  assert.doesNotMatch(body, /script|onload|alert/);
+});
+
+// Upload validation (and the SVG rewrite) vouches for a file's bytes as the
+// type its extension named. A rename into another type would skip all of it:
+// upload markup as .enc (which accepts any bytes), rename it to .svg.
+
+test("a rename can't change a file's type", async () => {
+  const { createStorageRoute } = await import("./storage");
+  const renamed: string[] = [];
+  const storage = {
+    existsOriginalPath: async (p: string) => p === "x.enc" || p === "photo.jpeg",
+    folderExists: async () => false,
+    renameOriginal: async (_from: string, to: string) => {
+      renamed.push(to);
+    },
+    invalidateAllCacheEntries: () => {},
+  };
+  const app = new Hono();
+  app.route("/storage", createStorageRoute({ ...deps(), storage } as any));
+  const rename = (from: string, name: string) =>
+    app.request(`/storage/${from}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+
+  assert.equal((await rename("x.enc", "x.svg")).status, 400);
+  // a dotfile: path.extname calls it extension-less, delivery reads "svg"
+  assert.equal((await rename("x.enc", ".svg")).status, 400);
+  assert.deepEqual(renamed, []);
+
+  // same type under another spelling is still a plain rename
+  assert.equal((await rename("photo.jpeg", "photo.jpg")).status, 200);
+  assert.deepEqual(renamed, ["photo.jpg"]);
+});

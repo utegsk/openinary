@@ -4,8 +4,10 @@ import {
   ALLOWED_UPLOAD_TYPES,
   allowedUploadExtensions,
   contentTypeForExt,
+  deliveryHeadersForExt,
   isDownloadOnlyExt,
   isOriginalOnlyExt,
+  sanitizeUploadContent,
   stripUrlHostile,
   validateUploadContent,
   validateUploadFileType,
@@ -95,7 +97,8 @@ test("accepts pdf uploads", () => {
 });
 
 test("still rejects disallowed types and ext/MIME mismatches", () => {
-  assert.ok(!validateUploadFileType("evil.svg", "image/svg+xml"));
+  assert.ok(!validateUploadFileType("logo.svg", "image/png"));
+  assert.ok(!validateUploadFileType("page.html", "image/svg+xml"));
   assert.ok(!validateUploadFileType("clip.wav", "video/mp4"));
 });
 
@@ -103,11 +106,15 @@ test("the existing image/video whitelist is preserved", () => {
   assert.deepEqual(ALLOWED_UPLOAD_TYPES["image/jpeg"], [".jpg", ".jpeg"]);
   assert.deepEqual(ALLOWED_UPLOAD_TYPES["image/heic"], [".heic", ".heif"]);
   assert.deepEqual(ALLOWED_UPLOAD_TYPES["video/mp4"], [".mp4"]);
-  // octet-stream now covers psd + the 3D types + encrypted files
+  // octet-stream covers the extension-only types: psd, 3D, fonts, encrypted
   assert.deepEqual(ALLOWED_UPLOAD_TYPES["application/octet-stream"], [
     ".psd",
     ".glb",
     ".gltf",
+    ".woff2",
+    ".woff",
+    ".ttf",
+    ".otf",
     ".enc",
   ]);
 });
@@ -220,11 +227,111 @@ test("encrypted files are accepted as bare ciphertext, and only as downloads", (
 });
 
 test("only known non-image, non-video types are original-only", () => {
-  for (const e of ["pdf", "enc", "ENC", "mp3", "wav", "ogg", "glb", "gltf"]) {
+  for (const e of ["pdf", "enc", "ENC", "mp3", "wav", "ogg", "glb", "gltf", "woff2", "woff", "ttf", "otf"]) {
     assert.ok(isOriginalOnlyExt(e), `${e} is never transformed`);
   }
   // transformable types, and anything unknown, keep the cached-variant cleanup
-  for (const e of ["jpg", "png", "webp", "gif", "psd", "heic", "mp4", "mov", "webm", "xyz", "", undefined]) {
+  for (const e of ["jpg", "png", "webp", "gif", "psd", "heic", "svg", "mp4", "mov", "webm", "xyz", "", undefined]) {
     assert.ok(!isOriginalOnlyExt(e), `${e} may have cached variants`);
+  }
+});
+
+// --- svg ----------------------------------------------------------------------
+// Accepted only as a real SVG document, and only ever stored as its sanitised
+// rewrite - see svg-sanitize.test.ts for what the rewrite removes.
+
+const utf8 = (text: string): Buffer => Buffer.from(text, "utf8");
+
+test("svg is accepted as image/svg+xml and served as such", () => {
+  assert.ok(validateUploadFileType("logo.svg", "image/svg+xml"));
+  assert.ok(validateUploadFileType("LOGO.SVG", "image/svg+xml"));
+  assert.equal(contentTypeForExt("svg"), "image/svg+xml");
+  assert.ok(allowedUploadExtensions().includes("svg"));
+});
+
+test("svg content must be an <svg> document, not HTML or anything else", () => {
+  const ok = [
+    '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    '\ufeff<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    // Illustrator-style prolog: declaration, generator comment, DOCTYPE
+    '<?xml version="1.0"?>\n<!-- Generator: Adobe Illustrator 27.0 -->\n' +
+      '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" ' +
+      '"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<svg version="1.1">',
+  ];
+  for (const text of ok) {
+    assert.ok(validateUploadContent("logo.svg", utf8(text)), text);
+  }
+  const bad = [
+    "<html><body><svg></svg></body></html>",
+    "<!DOCTYPE html><svg>",
+    "<svgx>",
+    "<script>alert(1)</script>",
+    '<!DOCTYPE svg [<!ENTITY x "y">]><svg>',
+    "\x89PNG\r\n\x1a\n",
+    "",
+  ];
+  for (const text of bad) {
+    assert.ok(!validateUploadContent("logo.svg", utf8(text)), text);
+  }
+});
+
+test("an svg upload is stored as its sanitised rewrite", () => {
+  const stored = sanitizeUploadContent(
+    "logo.svg",
+    utf8('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect/></svg>'),
+  ).toString();
+  assert.equal(stored, '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>');
+
+  // a document that can't be parsed is rejected, never stored as uploaded
+  assert.throws(() => sanitizeUploadContent("logo.svg", utf8("<svg><g></svg>")));
+
+  // every other type is stored byte for byte
+  const png = body("\x89PNG\r\n\x1a\n");
+  assert.equal(sanitizeUploadContent("photo.png", png), png);
+});
+
+test("svg delivery carries the sandbox CSP", () => {
+  assert.equal(
+    deliveryHeadersForExt("svg")["Content-Security-Policy"],
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+  );
+  assert.deepEqual(deliveryHeadersForExt("png"), {});
+  assert.deepEqual(deliveryHeadersForExt(undefined), {});
+});
+
+// --- fonts --------------------------------------------------------------------
+
+test("web fonts are accepted by magic bytes, as opaque originals", () => {
+  assert.ok(validateUploadFileType("Inter.woff2", "font/woff2"));
+  assert.ok(validateUploadFileType("Inter.woff", "font/woff"));
+  assert.ok(validateUploadFileType("Inter.ttf", "font/ttf"));
+  assert.ok(validateUploadFileType("Inter.otf", "font/otf"));
+  // what browsers and OSes actually send for fonts
+  assert.ok(validateUploadFileType("Inter.woff2", "application/octet-stream"));
+  assert.ok(validateUploadFileType("Inter.ttf", "application/x-font-ttf"));
+  assert.ok(!validateUploadFileType("Inter.woff2", "font/ttf"));
+
+  assert.ok(validateUploadContent("Inter.woff2", body("wOF2\x00\x01\x00\x00")));
+  assert.ok(validateUploadContent("Inter.woff", body("wOFF\x00\x01\x00\x00")));
+  assert.ok(validateUploadContent("Inter.ttf", body("\x00\x01\x00\x00\x00\x10")));
+  assert.ok(validateUploadContent("Inter.otf", body("OTTO\x00\x0c")));
+  // either sfnt flavour is valid under either extension
+  assert.ok(validateUploadContent("Inter.ttf", body("OTTO\x00\x0c")));
+  assert.ok(validateUploadContent("Inter.otf", body("\x00\x01\x00\x00\x00\x10")));
+
+  assert.ok(!validateUploadContent("evil.woff2", body("wOFF")));
+  assert.ok(!validateUploadContent("evil.woff", body("<script>")));
+  assert.ok(!validateUploadContent("evil.ttf", body("<svg onload=alert(1)>")));
+  assert.ok(!validateUploadContent("evil.otf", body("MZ\x90\x00")));
+
+  assert.equal(contentTypeForExt("woff2"), "font/woff2");
+  assert.equal(contentTypeForExt("woff"), "font/woff");
+  assert.equal(contentTypeForExt("ttf"), "font/ttf");
+  assert.equal(contentTypeForExt("otf"), "font/otf");
+});
+
+test("font delivery is CORS-open for cross-origin @font-face", () => {
+  for (const e of ["woff2", "woff", "ttf", "OTF"]) {
+    assert.equal(deliveryHeadersForExt(e)["Access-Control-Allow-Origin"], "*", e);
   }
 });

@@ -203,21 +203,32 @@ assert.equal(resolveAutoFormat("/t/cow.png", "avif"), "/t/cow.png");
 // unlike a cache-key drift (a harmless miss), a drift here accepts what
 // core rejects or vice versa. Sorted before comparing: only the mapping
 // matters, not declaration order.
+//
+// With one deliberate gap: types core only accepts because it checks or
+// rewrites the bytes, which this Worker's /upload cannot do yet. SVG is
+// stored as core's sanitised rewrite and fonts are matched by magic bytes;
+// the Worker has neither, so it keeps rejecting them (and index.ts keeps
+// serving any legacy SVG as an attachment). Listed here, by name, so that
+// gap stays a decision and any other drift still fails.
+const CORE_ONLY_EXTS = new Set([".svg", ".woff2", ".woff", ".ttf", ".otf"]);
+const coreWithoutContentCheckedTypes = Object.fromEntries(
+  Object.entries(CORE_ALLOWED_UPLOAD_TYPES)
+    .map(([mime, exts]) => [mime, exts.filter((e) => !CORE_ONLY_EXTS.has(e))])
+    .filter(([, exts]) => exts.length > 0),
+);
 assert.deepEqual(
   Object.fromEntries(
     Object.entries(ALLOWED_UPLOAD_TYPES).sort(([a], [b]) => a.localeCompare(b)),
   ),
   Object.fromEntries(
-    Object.entries(CORE_ALLOWED_UPLOAD_TYPES).sort(([a], [b]) =>
+    Object.entries(coreWithoutContentCheckedTypes).sort(([a], [b]) =>
       a.localeCompare(b),
     ),
   ),
 );
-// And the two validators agree on the interesting shapes: the svg
-// rejection this bump exists for, extension/MIME mismatch, browsers'
-// octet-stream fallback for .psd, and case-insensitivity.
+// And the two validators agree on the interesting shapes: extension/MIME
+// mismatch, browsers' octet-stream fallback for .psd, and case-insensitivity.
 for (const [name, mime] of [
-  ["logo.svg", "image/svg+xml"],
   ["logo.svg", "image/png"],
   ["photo.jpg", "image/jpeg"],
   ["PHOTO.JPG", "image/jpeg"],
@@ -232,7 +243,15 @@ for (const [name, mime] of [
     `validators disagree on ${name} (${mime})`,
   );
 }
-assert.equal(validateUploadFileType("logo.svg", "image/svg+xml"), false);
+// The gap itself: core accepts these, the Worker does not.
+for (const [name, mime] of [
+  ["logo.svg", "image/svg+xml"],
+  ["Inter.woff2", "font/woff2"],
+  ["Inter.ttf", "application/octet-stream"],
+] as const) {
+  assert.equal(coreValidateUploadFileType(name, mime), true, name);
+  assert.equal(validateUploadFileType(name, mime), false, name);
+}
 
 // Same reasoning for the other half of "what may enter storage": core strips
 // the characters that make a key unaddressable through a URL, and so does

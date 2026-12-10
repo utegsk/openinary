@@ -17,6 +17,7 @@ import {
   performPeriodicCacheCleanup,
 } from "../routes/transform-helpers";
 import { TRANSFORMATION_PRIORITY } from "../utils/video/config";
+import { rasterImageTypeOf } from "../utils/upload-validation";
 import {
   VIDEO_FORMATS,
   contentTypeForFormat,
@@ -25,6 +26,16 @@ import {
 
 const isVideo = (ext: string | undefined): ext is string =>
   !!ext && VIDEO_FORMATS.has(ext);
+
+/** Raster images: a bare URL still gets an auto-selected output format. */
+const isRasterImage = (ext: string | undefined): boolean =>
+  !!ext?.match(/jpe?g|png|webp|avif|gif|psd/);
+
+/**
+ * SVG is served as its (sanitised) original on a bare URL and rasterised by
+ * sharp only when the URL carries transform parameters.
+ */
+const isSvg = (ext: string | undefined): boolean => ext === "svg";
 
 // Types for the service
 export interface TransformRequest {
@@ -186,8 +197,12 @@ export class TransformService {
     let effectiveParams = { ...params };
     let cachePath = getCachePath(path);
 
-    // Determine optimal format if not explicitly specified
-    if (!params.format && ext?.match(/jpe?g|png|webp|avif|gif|psd/)) {
+    // Determine optimal format if not explicitly specified. An SVG only gets
+    // one once it is being rasterised: its bare URL is the original, and a
+    // rasterised one must carry its format in the cache key like any image.
+    const rasterising =
+      isRasterImage(ext) || (isSvg(ext) && Object.keys(params).length > 0);
+    if (!params.format && rasterising) {
       const optimalFormat = this.compression.determineOptimalFormatForCache(
         userAgent,
         acceptHeader,
@@ -264,11 +279,21 @@ export class TransformService {
     // f_avif on a .mp4 caches an image, and the route's path-extension
     // fallback would mislabel it video/mp4 (browsers then render an empty
     // player). Mirrors the contentType the worker uploads to cloud cache.
+    //
+    // Images likewise: a cached variant is whatever format it was encoded to,
+    // which for a rasterised .svg is never image/svg+xml - and unlike raster
+    // types, browsers will not sniff their way past that label. Formats that
+    // don't name an image type (f_auto) are read from the bytes' signature.
+    const imageType = effectiveParams.format
+      ? contentTypeForFormat(String(effectiveParams.format))
+      : "";
     const contentType = isVideo(ext)
       ? contentTypeForFormat(
           determineOutputFormat(ext, effectiveParams.format).format,
         )
-      : ""; // Images: route handler falls back to path extension
+      : imageType.startsWith("image/")
+        ? imageType
+        : (rasterImageTypeOf(buffer) ?? "");
 
     return {
       buffer,
@@ -313,7 +338,7 @@ export class TransformService {
       );
     }
 
-    const isTransformableImage = !!ext?.match(/jpe?g|png|webp|avif|gif|psd/);
+    const isTransformableImage = isRasterImage(ext) || isSvg(ext);
 
     // Reached only when effectiveParams is non-empty - the bare-URL case
     // short-circuits to streamOriginal above. A transform was requested on a

@@ -53,7 +53,7 @@ function acceptsExactly(accept: string, mediaType: string): boolean {
  * Picks the output format for a URL that does not name one: AVIF, then WebP,
  * when the client lists them, else a baseline every client decodes that keeps
  * what the source can carry: GIF for a GIF (animation), PNG for a source that
- * may have transparency, JPEG for the rest. Without this a transparent logo
+ * may have transparency (svg included, once rasterised), JPEG for the rest. Without this a transparent logo
  * would be flattened onto black for a client that lists neither.
  */
 export function negotiateImageFormat(
@@ -74,30 +74,5 @@ const ALPHA_CAPABLE_SOURCES: ReadonlySet<string> = new Set([
   "webp",
   "avif",
   "psd",
+  "svg", // rasterised: SVGs are mostly logos and icons on transparency
 ]);
-
-/**
- * Whether `bytes` are actually encoded as `format`, from their magic numbers.
- *
- * Guards cache hits: an older build could store bytes of one format under
- * another format's cache key (its compression fallback kept the source
- * format). Those entries must be re-encoded, not served under a label that
- * no longer matches.
- */
-export function isEncodedAs(bytes: Buffer, format: ImageOutputFormat): boolean {
-  const at = (offset: number, text: string) =>
-    bytes.length >= offset + text.length &&
-    bytes.toString("latin1", offset, offset + text.length) === text;
-  switch (format) {
-    case "avif":
-      return at(4, "ftypavif") || at(4, "ftypavis");
-    case "webp":
-      return at(0, "RIFF") && at(8, "WEBP");
-    case "jpeg":
-      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    case "png":
-      return bytes.length >= 8 && bytes[0] === 0x89 && at(1, "PNG\r\n\x1a\n");
-    case "gif":
-      return at(0, "GIF87a") || at(0, "GIF89a");
-  }
-}

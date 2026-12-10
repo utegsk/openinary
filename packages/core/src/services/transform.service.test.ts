@@ -181,7 +181,6 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
   // get one, an svg must not.
   const original = await service.transform({
     path: "/t/brand/logo.svg",
-    userAgent: "",
     acceptHeader: "image/avif,image/webp,*/*",
     context: {} as any,
   });
@@ -190,7 +189,6 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
 
   const raster = await service.transform({
     path: "/t/w_20,f_png/brand/logo.svg",
-    userAgent: "",
     context: {} as any,
   });
   assert.equal(raster.status, undefined);
@@ -204,19 +202,20 @@ test("a bare svg URL streams the stored original; transform params rasterise it"
 test("a cached rasterised svg is labelled with its raster type", async () => {
   const storage = fakeStorage();
   storage.exists = async () => true; // cloud cache hit
-  storage.download = async () => Buffer.from("png-bytes");
+  // PNG signature: a cached entry is only served if its bytes match its key
+  storage.download = async () =>
+    Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), Buffer.alloc(32)]);
   const service = new TransformService(storage, fakeQueue());
 
   const result = await service.transform({
     path: "/t/w_20,f_png/brand/logo.svg",
-    userAgent: "",
     context: {} as any,
   });
   // not "", which the route would turn into image/svg+xml from the extension
   assert.equal(result.contentType, "image/png");
 });
 
-test("a cached f_auto svg variant is labelled by its bytes", async () => {
+test("a cached f_auto svg variant is labelled by its negotiated format", async () => {
   const storage = fakeStorage();
   storage.exists = async () => true; // cloud cache hit
   storage.download = async () =>
@@ -225,8 +224,9 @@ test("a cached f_auto svg variant is labelled by its bytes", async () => {
 
   const result = await service.transform({
     path: "/t/w_20,f_auto/brand/logo.svg",
-    userAgent: "",
+    acceptHeader: "image/webp,*/*",
     context: {} as any,
   });
   assert.equal(result.contentType, "image/webp");
+  assert.equal(result.headers.Vary, "Accept");
 });

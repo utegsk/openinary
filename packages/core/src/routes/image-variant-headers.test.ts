@@ -257,3 +257,26 @@ test("a cache entry whose bytes are not in its key's format is re-encoded", asyn
   assert.equal(sniff(body), "image/avif", "served re-encoded, not as stored");
   assert.equal(sniff([...storage.cache.values()][0]), "image/avif", "entry repaired");
 });
+
+test("a rasterised svg is labelled by its raster format, varies on Accept, stays sandboxed", async () => {
+  const svg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="#c33"/></svg>',
+  );
+  const get = server(memoryStorage({ "brand/logo.svg": svg }));
+  const cases: Array<[string, string]> = [
+    [CHROME_ACCEPT, "image/avif"],
+    ["image/png", "image/png"], // the transparency-keeping baseline
+  ];
+  for (const pass of ["fresh", "cached"]) {
+    for (const [accept, type] of cases) {
+      const { res, body } = await get("/t/w_20/brand/logo.svg", { Accept: accept });
+      const label = `${accept} ${pass}`;
+      assert.equal(res.status, 200, label);
+      assert.equal(res.headers.get("content-type"), type, label);
+      assert.equal(sniff(body), type, label);
+      assert.ok(varyNames(res).includes("accept"), label);
+      assert.ok(res.headers.get("content-security-policy"), `${label}: svg CSP kept`);
+      assert.equal(res.headers.get("x-content-type-options"), "nosniff", label);
+    }
+  }
+});

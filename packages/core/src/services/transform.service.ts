@@ -25,9 +25,9 @@ import {
 } from "../utils/video/format";
 import {
   explicitImageFormat,
-  isEncodedAs,
   negotiateImageFormat,
 } from "../utils/image/negotiate";
+import { rasterImageTypeOf } from "../utils/upload-validation";
 
 const isVideo = (ext: string | undefined): ext is string =>
   !!ext && VIDEO_FORMATS.has(ext);
@@ -156,11 +156,11 @@ export class TransformService {
         cacheResult.cloudCacheBuffer ?? cacheResult.localCacheBuffer;
       // An image entry whose bytes are not in its key's format was written by
       // an older build; it is re-encoded below, which overwrites it.
-      const imageFormat = explicitImageFormat(effectiveParams.format);
       const cachedIsValid =
         !!cachedBuffer &&
         (isVideo(ext) ||
-          (!!imageFormat && isEncodedAs(cachedBuffer, imageFormat)));
+          rasterImageTypeOf(cachedBuffer) ===
+            contentTypeForFormat(effectiveParams.format));
       if (cachedBuffer && !cachedIsValid) {
         logger.warn(
           { filePath, format: effectiveParams.format },

@@ -329,6 +329,8 @@ test("a rename can't change a file's type", async () => {
     });
 
   assert.equal((await rename("x.enc", "x.svg")).status, 400);
+  // a dotfile: path.extname calls it extension-less, delivery reads "svg"
+  assert.equal((await rename("x.enc", ".svg")).status, 400);
   assert.deepEqual(renamed, []);
 
   // same type under another spelling is still a plain rename

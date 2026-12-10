@@ -17,6 +17,7 @@ import {
   performPeriodicCacheCleanup,
 } from "../routes/transform-helpers";
 import { TRANSFORMATION_PRIORITY } from "../utils/video/config";
+import { rasterImageTypeOf } from "../utils/upload-validation";
 import {
   VIDEO_FORMATS,
   contentTypeForFormat,
@@ -282,7 +283,7 @@ export class TransformService {
     // Images likewise: a cached variant is whatever format it was encoded to,
     // which for a rasterised .svg is never image/svg+xml - and unlike raster
     // types, browsers will not sniff their way past that label. Formats that
-    // don't name an image type (f_auto) still fall back to the extension.
+    // don't name an image type (f_auto) are read from the bytes' signature.
     const imageType = effectiveParams.format
       ? contentTypeForFormat(String(effectiveParams.format))
       : "";
@@ -292,7 +293,7 @@ export class TransformService {
         )
       : imageType.startsWith("image/")
         ? imageType
-        : "";
+        : (rasterImageTypeOf(buffer) ?? "");
 
     return {
       buffer,

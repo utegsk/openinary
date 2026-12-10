@@ -179,10 +179,35 @@ test("a fragment href means a fragment, not a relative URL", () => {
   );
 });
 
+test("url( only counts ASCII spaces before #, and a quoted # can't span a line", () => {
+  const nbsp = String.fromCharCode(0xa0);
+  assert.equal(
+    clean(`<svg ${NS}><rect style="mask:url(${nbsp}#x)"/></svg>`),
+    `<svg ${NS}><rect/></svg>`,
+  );
+  assert.equal(
+    clean(`<svg ${NS}><style>.a{mask:url('#\n}@import "https://evil.example/x.css";.b{')}</style></svg>`),
+    `<svg ${NS}/>`,
+  );
+});
+
+test("only known CSS functions are allowed", () => {
+  const out = clean(
+    `<svg ${NS}><style>.a{background-image:src("https://evil.example/s.png")}</style>` +
+      `<rect transform="translate(1 1) rotate(45)" fill="rgb(1,2,3)" style="width:calc(1px + 2%)"/>` +
+      `<rect style="mask:attr(data-u url)"/></svg>`,
+  );
+  assert.equal(
+    out,
+    `<svg ${NS}><rect transform="translate(1 1) rotate(45)" fill="rgb(1,2,3)" style="width:calc(1px + 2%)"/><rect/></svg>`,
+  );
+});
+
 test("a pathological stylesheet is checked in linear time", () => {
   const start = Date.now();
   clean(`<svg ${NS}><style>${"url(".repeat(50000)}</style></svg>`);
   clean(`<svg ${NS}><rect fill="${"url(#".repeat(50000)}"/></svg>`);
+  clean(`<svg ${NS}><rect fill="${"a".repeat(200000)}"/></svg>`);
   assert.ok(Date.now() - start < 1000, `took ${Date.now() - start}ms`);
 });
 

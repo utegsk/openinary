@@ -303,6 +303,19 @@ export function validateUploadContent(
 }
 
 /**
+ * The raster image type these bytes are, by signature, or undefined. For
+ * labelling an encoded variant whose format the URL doesn't name (f_auto).
+ */
+export function rasterImageTypeOf(content: Buffer): string | undefined {
+  const head = content.subarray(0, SNIFF_BYTES);
+  for (const ext of ["png", "jpg", "gif", "webp", "avif"]) {
+    const type = TYPE_BY_EXT.get(ext);
+    if (type?.matches(head)) return type.contentType;
+  }
+  return undefined;
+}
+
+/**
  * The bytes to store for an upload that passed validateUploadContent: the
  * upload itself, or for a type with a sanitiser (svg) its rewritten form.
  * Throws when the file cannot be made safe - reject the upload then.

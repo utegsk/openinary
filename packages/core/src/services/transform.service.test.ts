@@ -225,3 +225,18 @@ test("a cached rasterised svg is labelled with its raster type", async () => {
   // not "", which the route would turn into image/svg+xml from the extension
   assert.equal(result.contentType, "image/png");
 });
+
+test("a cached f_auto svg variant is labelled by its bytes", async () => {
+  const storage = fakeStorage();
+  storage.exists = async () => true; // cloud cache hit
+  storage.download = async () =>
+    Buffer.concat([Buffer.from("RIFF\0\0\0\0WEBP", "latin1"), Buffer.alloc(32)]);
+  const service = new TransformService(storage, fakeQueue());
+
+  const result = await service.transform({
+    path: "/t/w_20,f_auto/brand/logo.svg",
+    userAgent: "",
+    context: {} as any,
+  });
+  assert.equal(result.contentType, "image/webp");
+});

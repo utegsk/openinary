@@ -168,7 +168,31 @@ const schemeProbe = (raw: string): string => raw.replace(URL_IGNORED, "");
  * `url(#id)` - a reference inside the document, quoted or not. Each part is a
  * single character class, so matching is linear on any input.
  */
-const LOCAL_URL = /url\(\s*(?:#[^\s'"()\\]*|'#[^'()\\]*'|"#[^"()\\]*")\s*\)/gi;
+// CSS whitespace is ASCII only: `url(\u00a0#x)` is a relative URL, not a
+// fragment, so \s (which includes NBSP, U+2028, U+FEFF) must not be used. A
+// quoted form can't span a newline either - CSS ends the string there.
+const LOCAL_URL =
+  /url\([ \t\n\r\f]*(?:#[^ \t\n\r\f'"()\\]*|'#[^'()\\\n\r\f]*'|"#[^"()\\\n\r\f]*")[ \t\n\r\f]*\)/gi;
+
+/**
+ * CSS functions an SVG has a use for. Anything else is refused, so a URL-taking
+ * function added to CSS later (src(), image(), ...) can't slip through a
+ * blocklist. Also checked on presentation attributes, hence the transforms.
+ */
+const CSS_FUNCTIONS = new Set([
+  "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch",
+  "color-mix", "calc", "min", "max", "clamp", "var",
+  "translate", "translatex", "translatey", "translate3d", "rotate", "rotatex",
+  "rotatey", "rotatez", "rotate3d", "scale", "scalex", "scaley", "scale3d",
+  "skew", "skewx", "skewy", "matrix", "matrix3d", "perspective",
+  "cubic-bezier", "steps", "linear",
+  "blur", "brightness", "contrast", "drop-shadow", "grayscale", "hue-rotate",
+  "invert", "opacity", "saturate", "sepia",
+  "linear-gradient", "radial-gradient", "conic-gradient",
+  "repeating-linear-gradient", "repeating-radial-gradient",
+  "repeating-conic-gradient", "not", "is", "where", "nth-child",
+  "nth-of-type", "nth-last-child", "nth-last-of-type",
+]);
 
 /** Anything in CSS that can load, run or hide something. */
 const CSS_UNSAFE =
@@ -181,7 +205,14 @@ const CSS_UNSAFE =
  */
 function isSafeCss(css: string): boolean {
   if (DANGEROUS_SCHEME.test(schemeProbe(css))) return false;
-  return !CSS_UNSAFE.test(css.replace(LOCAL_URL, ""));
+  const rest = css.replace(LOCAL_URL, "");
+  if (CSS_UNSAFE.test(rest)) return false;
+  // The lookbehind anchors each match at the start of a name, which keeps
+  // this linear on a long run of name characters with no "(".
+  for (const m of rest.matchAll(/(?<![\w-])([A-Za-z_-][\w-]*)\(/g)) {
+    if (!CSS_FUNCTIONS.has(m[1].toLowerCase())) return false;
+  }
+  return true;
 }
 
 type XmlNode = Record<string, unknown> & { ":@"?: Record<string, string> };

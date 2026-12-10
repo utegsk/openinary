@@ -704,9 +704,15 @@ export function createStorageRoute(deps: RouteDeps) {
     // its extension named at upload. Renaming it into another type would
     // serve those bytes as something they were never checked to be, e.g. an
     // .enc (any bytes) renamed to .svg. Folders carry no type of their own.
+    // The extension is read the way delivery reads it (everything after the
+    // last dot), not with path.extname, which calls ".svg" extension-less.
+    const extOf = (p: string): string => {
+      const name = path.posix.basename(p);
+      const dot = name.lastIndexOf(".");
+      return dot === -1 ? "" : name.slice(dot + 1);
+    };
     const typeChanges =
-      contentTypeForExt(path.posix.extname(filePath).slice(1)) !==
-      contentTypeForExt(path.posix.extname(newPath).slice(1));
+      contentTypeForExt(extOf(filePath)) !== contentTypeForExt(extOf(newPath));
 
     try {
       const isFile = await pathExists(filePath);
